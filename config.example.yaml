@@ -1,0 +1,88 @@
+# 跨基准评测节点配置模板
+#
+# 用法：
+#   python -m crossbench_eval plan     -c config.example.yaml
+#   python -m crossbench_eval describe -c config.example.yaml
+#   python -m crossbench_eval run      -c config.example.yaml
+#
+# 三个评测节点（RoboDojo / RoboTwin / LIBERO）需要先在宿主机上由 PAOS 启动，
+# 本节点只通过各自的 Forge Gateway HTTP Tool API 拉取评测，不包含、不复制节点源码。
+schema_version: "0.1"
+
+benchmarks:
+  robodojo:
+    # 指向 robodojo skill 制品解包目录（只读 skill.yaml / profiles/<profile>/*.yaml）
+    skill_root: D:/具身智能/robodojo-0.4.14.tar/robodojo-0.4.14
+    profile: smolvla
+    # gateway_url 缺省从 skill.yaml 的 gateway_url 读取（http://127.0.0.1:19011）
+    # gateway_url: http://127.0.0.1:19011
+    defaults:
+      num_runs: 1
+      max_steps: 700
+      seed: 0
+
+  robotwin:
+    skill_root: D:/具身智能/robotwin-benchmark-0.4.16.tar/robotwin-benchmark-0.4.16
+    profile: smolvla
+    # gateway_url 缺省 http://127.0.0.1:19132
+    defaults:
+      num_runs: 1
+      max_steps: 1800
+      seed: 0
+
+  libero:
+    skill_root: D:/具身智能/libero-0.5.16.tar/libero-0.5.16
+    profile: smolvla
+    # gateway_url 缺省 http://127.0.0.1:19003
+    defaults:
+      num_runs: 1
+      max_steps: 520
+      seed: 0
+
+run:
+  # 每次 run 落盘到 <output_dir>/<run_id>/
+  output_dir: runs/crossbench
+  poll_interval_s: 2.0
+  http_timeout_s: 30.0
+  policy_ready_timeout_s: 900.0
+  # 可选：单个 batch session 的墙钟上限（秒）；超时会发 stop 并在宽限期收终态。
+  # 不设 = 不设上限（等待评测节点自己跑完）。
+  case_timeout_s: null
+  stop_grace_s: 60.0
+  result_wait_s: 30.0
+
+# 每一个 case 都必须同时包含 robodojo / robotwin / libero 三个绑定。
+# 各节点范式不同，参数按节点条件写死：
+# - robodojo: task_ids / init_state_ids / num_runs / max_steps / seed（无 suite；suite 不能 run 时切换，
+#             写 suite 只与节点当前 suite 做一致性校验）
+# - robotwin: suite 必填且只能是 "robotwin"；num_runs 只能 1；max_steps ≤ 1800
+# - libero:   suite 可选，取值 libero_10 / libero_spatial / libero_object / libero_goal
+# task_ids / init_state_ids 必须显式给出（int 列表或 "0-2,5" 范围串），不允许省略/null。
+cases:
+  - id: case_001
+    description: put bottles into dustbin 同逻辑 case 示例（按实际任务配对修改）
+    robodojo:
+      task_ids: [0]
+      init_state_ids: [0]
+    robotwin:
+      suite: robotwin
+      task_ids: [0]
+      init_state_ids: [0]
+    libero:
+      suite: libero_10
+      task_ids: [0]
+      init_state_ids: [0]
+
+  - id: case_002
+    description: 第二条 case 示例；每个 case 都同时进三个评测节点
+    robodojo:
+      task_ids: [1]
+      init_state_ids: [0]
+    robotwin:
+      suite: robotwin
+      task_ids: [1]
+      init_state_ids: [0]
+    libero:
+      suite: libero_spatial
+      task_ids: [1]
+      init_state_ids: [0]
