@@ -1,20 +1,25 @@
 # 跨基准评测节点配置模板
 #
-# 用法：
-#   python -m crossbench_eval plan     -c config.example.yaml
-#   python -m crossbench_eval describe -c config.example.yaml
-#   python -m crossbench_eval run      -c config.example.yaml
+# 用法：复制为 config.yaml 后按注释修改；
+#   python -m crossbench_eval plan     -c config.yaml
+#   python -m crossbench_eval describe -c config.yaml
+#   python -m crossbench_eval run      -c config.yaml
 #
-# 三个评测节点（RoboDojo / RoboTwin / LIBERO）需要先在宿主机上由 PAOS 启动，
-# 本节点只通过各自的 Forge Gateway HTTP Tool API 拉取评测，不包含、不复制节点源码。
+# 三个评测节点（RoboDojo / RoboTwin / LIBERO）需要先在能访问其 Gateway 的机器上
+# 由 PAOS 启动；把三个基准 skill 制品解包到本配置同目录的 skills/ 下（或改下面的
+# skill_root 路径）。本节点只通过各自的 Forge Gateway HTTP Tool API 拉取评测，
+# 不包含、不复制节点源码。
 schema_version: "0.1"
 
 benchmarks:
   robodojo:
     # 指向 robodojo skill 制品解包目录（只读 skill.yaml / profiles/<profile>/*.yaml）
-    skill_root: D:/具身智能/robodojo-0.4.14.tar/robodojo-0.4.14
+    # 路径相对本配置文件所在目录；也可写绝对路径，或改成你自己的解包位置。
+    skill_root: skills/robodojo-0.4.14
     profile: smolvla
     # gateway_url 缺省从 skill.yaml 的 gateway_url 读取（http://127.0.0.1:19011）
+    # 三个基准 Skill 跑在别的机器/容器时，在这里改成可达地址，例如：
+    # gateway_url: http://192.168.1.20:19011
     # gateway_url: http://127.0.0.1:19011
     defaults:
       num_runs: 1
@@ -22,18 +27,18 @@ benchmarks:
       seed: 0
 
   robotwin:
-    skill_root: D:/具身智能/robotwin-benchmark-0.4.16.tar/robotwin-benchmark-0.4.16
+    skill_root: skills/robotwin-benchmark-0.4.16
     profile: smolvla
-    # gateway_url 缺省 http://127.0.0.1:19132
+    # gateway_url 缺省 http://127.0.0.1:19132（同上可覆盖为远端地址）
     defaults:
       num_runs: 1
       max_steps: 1800
       seed: 0
 
   libero:
-    skill_root: D:/具身智能/libero-0.5.16.tar/libero-0.5.16
+    skill_root: skills/libero-0.5.16
     profile: smolvla
-    # gateway_url 缺省 http://127.0.0.1:19003
+    # gateway_url 缺省 http://127.0.0.1:19003（同上可覆盖为远端地址）
     defaults:
       num_runs: 1
       max_steps: 520

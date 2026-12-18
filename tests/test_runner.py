@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import threading
+import time
 from pathlib import Path
 
 from conftest import default_case, write_config
@@ -235,6 +237,25 @@ def test_case_timeout_requests_stop_and_keeps_stopped_result(
     )
     assert raw["timed_out"] is True
     assert raw["terminal_phase"] == "stopped"
+
+
+def test_single_case_reaches_all_three_benchmarks_concurrently(
+    tmp_path: Path,
+    skill_trees: dict[str, Path],
+    fake_gateways: dict,
+    gateway_factory,
+) -> None:
+    barrier = threading.Barrier(3)
+    for gw in fake_gateways.values():
+        gw.run_barrier = barrier
+    path = write_config(tmp_path / "cb.yaml", skill_trees)
+    runner = CrossBenchRunner(load_config(path), client_factory=gateway_factory, log=None)
+    outcome = runner.run()
+    assert outcome.summary["complete"] is True
+    # 三条 benchmark lane 必须同时到达 run 调用，否则 Barrier 会 BrokenBarrierError
+    assert barrier.n_waiting == 0
+    for benchmark in ("robodojo", "robotwin", "libero"):
+        assert len(fake_gateways[benchmark].run_calls) == 1
 
 
 def test_case_filter_still_dispatches_to_three_benchmarks(

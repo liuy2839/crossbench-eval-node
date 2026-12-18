@@ -187,9 +187,16 @@ class CrossBenchRunner:
 
     # ------------------------------------------------------------------ run
 
-    def run(self, case_ids: list[str] | None = None) -> RunOutcome:
+    def run(
+        self,
+        case_ids: list[str] | None = None,
+        *,
+        run_id: str | None = None,
+        stop_event: threading.Event | None = None,
+    ) -> RunOutcome:
         cases = self._select_cases(case_ids)
-        run_id = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + uuid.uuid4().hex[:8]
+        if run_id is None:
+            run_id = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + uuid.uuid4().hex[:8]
         run_dir = self.config.run.output_dir / run_id
         run_dir.mkdir(parents=True, exist_ok=False)
         started_at = _utc_iso()
@@ -232,7 +239,9 @@ class CrossBenchRunner:
         lanes: dict[str, LaneOutcome] = {}
         with ThreadPoolExecutor(max_workers=3, thread_name_prefix="crossbench") as pool:
             futures = {
-                benchmark: pool.submit(self._run_lane, benchmark, cases, run_dir, run_id)
+                benchmark: pool.submit(
+                    self._run_lane, benchmark, cases, run_dir, run_id, stop_event
+                )
                 for benchmark in BENCHMARKS
             }
             for benchmark in BENCHMARKS:
@@ -249,7 +258,12 @@ class CrossBenchRunner:
     # ------------------------------------------------------------------ lane
 
     def _run_lane(
-        self, benchmark: str, cases: list[CaseConfig], run_dir: Path, run_id: str
+        self,
+        benchmark: str,
+        cases: list[CaseConfig],
+        run_dir: Path,
+        run_id: str,
+        stop_event: threading.Event | None = None,
     ) -> LaneOutcome:
         bench_cfg = self.config.benchmarks[benchmark]
         capabilities: dict[str, dict[str, Any]] = {}
@@ -312,6 +326,7 @@ class CrossBenchRunner:
                             target="running",
                             timeout_s=self.config.run.policy_ready_timeout_s,
                             label=f"{benchmark} policy",
+                            stop_event=stop_event,
                         )
                     except Exception as exc:  # noqa: BLE001 - policy 起不来是 lane 级失败
                         raise _PolicySessionError(
@@ -322,7 +337,11 @@ class CrossBenchRunner:
                     return policy_invocation
 
                 try:
+                    started = time.time()
                     for case in cases:
+                        if stop_event is not None and stop_event.is_set():
+                            self._emit(f"[{benchmark}] 收到 client stop，停止该 lane 的剩余 case")
+                            break
                         started = time.time()
                         try:
                             record = self._run_case(
@@ -335,6 +354,7 @@ class CrossBenchRunner:
                                 capabilities,
                                 ensure_policy,
                                 run_id,
+                                stop_event,
                             )
                         except _PolicySessionError as exc:
                             lane_error = str(exc)
@@ -358,6 +378,20 @@ class CrossBenchRunner:
                             self._write_raw_record(run_dir, record)
                         records.append(record)
                         done_case_ids.add(case.case_id)
+                    remaining = [case for case in cases if case.case_id not in done_case_ids]
+                    if remaining:
+                        reason = (
+                            "stopped by client"
+                            if stop_event is not None and stop_event.is_set()
+                            else lane_error or "case not run"
+                        )
+                        for pending in remaining:
+                            record = self._error_record(
+                                pending.case_id, benchmark, flow, reason, started
+                            )
+                            self._write_raw_record(run_dir, record)
+                            records.append(record)
+                            done_case_ids.add(pending.case_id)
                 finally:
                     if policy_invocation is not None and flow.policy_tool is not None:
                         self._stop_policy(client, benchmark, policy_invocation)
@@ -386,6 +420,7 @@ class CrossBenchRunner:
         capabilities: dict[str, dict[str, Any]],
         ensure_policy: Callable[[], str | None],
         run_id: str,
+        stop_event: threading.Event | None = None,
     ) -> dict[str, Any]:
         started = time.time()
         binding = case.bindings[benchmark]
@@ -409,7 +444,9 @@ class CrossBenchRunner:
             f"[{case.case_id}][{benchmark}] run started inv={invocation_id} args="
             f"{json.dumps(run_arguments, ensure_ascii=False, sort_keys=True)}"
         )
-        terminal = self._wait_for_session(client, invocation_id, benchmark, case.case_id)
+        terminal = self._wait_for_session(
+            client, invocation_id, benchmark, case.case_id, stop_event=stop_event
+        )
         self._emit(
             f"[{case.case_id}][{benchmark}] terminal phase={terminal['phase']} "
             f"timed_out={terminal['timed_out']} error={terminal['error']}"
@@ -519,11 +556,14 @@ class CrossBenchRunner:
         target: str,
         timeout_s: float,
         label: str,
+        stop_event: threading.Event | None = None,
     ) -> dict[str, Any]:
         poll_s = self.config.run.poll_interval_s
         deadline = time.monotonic() + timeout_s
         consecutive_errors = 0
         while True:
+            if stop_event is not None and stop_event.is_set():
+                raise CrossBenchError(f"{label} session {invocation_id} 等待期间收到 client stop")
             try:
                 snapshot = client.invocation_status(invocation_id)
                 consecutive_errors = 0
@@ -550,7 +590,13 @@ class CrossBenchRunner:
             time.sleep(poll_s)
 
     def _wait_for_session(
-        self, client: GatewayClient, invocation_id: str, benchmark: str, case_id: str
+        self,
+        client: GatewayClient,
+        invocation_id: str,
+        benchmark: str,
+        case_id: str,
+        *,
+        stop_event: threading.Event | None = None,
     ) -> dict[str, Any]:
         poll_s = self.config.run.poll_interval_s
         case_timeout = self.config.run.case_timeout_s
@@ -587,10 +633,17 @@ class CrossBenchRunner:
                     error=result_error,
                 )
             now = time.monotonic()
-            if deadline is not None and now >= deadline and not stop_requested:
+            stop_triggered = stop_event is not None and stop_event.is_set()
+            if not stop_requested and (
+                stop_triggered or (deadline is not None and now >= deadline)
+            ):
+                reason = (
+                    "收到 client stop"
+                    if stop_triggered
+                    else f"超过 case_timeout={case_timeout}s"
+                )
                 self._emit(
-                    f"[{case_id}][{benchmark}] 超过 case_timeout={case_timeout}s，"
-                    f"请求 stop inv={invocation_id}"
+                    f"[{case_id}][{benchmark}] {reason}，请求 stop inv={invocation_id}"
                 )
                 stop_requested = True
                 timed_out = True

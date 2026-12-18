@@ -88,3 +88,39 @@ def test_unknown_run_option_rejected(tmp_path: Path, skill_trees: dict[str, Path
     path = write_config(tmp_path / "cb.yaml", skill_trees, run={"nope": 1})
     with pytest.raises(ConfigError, match="run 含不支持的键"):
         load_config(path)
+
+
+def test_relative_skill_root_resolves_from_config_directory(
+    tmp_path: Path, skill_trees: dict[str, Path]
+) -> None:
+    project = tmp_path / "somewhere" / "project"
+    project.mkdir(parents=True)
+    for benchmark, root in skill_trees.items():
+        target = project / "skills" / root.name
+        target.mkdir(parents=True)
+        for item in root.rglob("*"):
+            if item.is_file():
+                dest = target / item.relative_to(root)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(item.read_bytes())
+    raw = {
+        "schema_version": "0.1",
+        "benchmarks": {
+            benchmark: {
+                "skill_root": f"skills/{skill_trees[benchmark].name}",
+                "profile": "smolvla",
+                "defaults": {"num_runs": 1, "max_steps": 100, "seed": 0},
+            }
+            for benchmark in ("robodojo", "robotwin", "libero")
+        },
+        "run": {"output_dir": "runs/out"},
+        "cases": [default_case()],
+    }
+    config_path = project / "config.yaml"
+    import yaml
+
+    config_path.write_text(yaml.safe_dump(raw, sort_keys=False), encoding="utf-8")
+    loaded = load_config(config_path)
+    for benchmark, root in skill_trees.items():
+        assert loaded.benchmarks[benchmark].skill_root == (project / "skills" / root.name).resolve()
+    assert loaded.run.output_dir == (project / "runs/out").resolve()

@@ -12,6 +12,7 @@ from . import __version__
 from .config import load_config
 from .errors import CrossBenchError
 from .runner import CrossBenchRunner
+from .server import DEFAULT_HTTP_PORT, serve
 
 
 def _json_dump(payload: Any) -> None:
@@ -70,6 +71,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="只运行指定 case（可重复）；缺省全部 case。仍然会同时进三个评测节点",
     )
 
+    p_serve = sub.add_parser(
+        "serve", help="启动 HTTP 节点接口，供 agent/编排层直接调用（后台 run + 轮询结果）"
+    )
+    _add_common(p_serve)
+    p_serve.add_argument("--host", default="127.0.0.1", help="监听地址（默认 127.0.0.1）")
+    p_serve.add_argument(
+        "--port",
+        type=int,
+        default=DEFAULT_HTTP_PORT,
+        help=f"监听端口（默认 {DEFAULT_HTTP_PORT}）",
+    )
+
     return parser
 
 
@@ -104,6 +117,12 @@ def cmd_run(args: argparse.Namespace) -> int:
     return 0 if outcome.summary["complete"] else 1
 
 
+def cmd_serve(args: argparse.Namespace) -> int:
+    config = load_config(args.config)
+    serve(config, host=args.host, port=args.port, log=_print_log)
+    return 0
+
+
 def _force_utf8_stdio() -> None:
     for stream in (sys.stdout, sys.stderr):
         reconfigure = getattr(stream, "reconfigure", None)
@@ -118,7 +137,7 @@ def main(argv: list[str] | None = None) -> int:
     _force_utf8_stdio()
     parser = build_parser()
     args = parser.parse_args(argv)
-    handlers = {"plan": cmd_plan, "describe": cmd_describe, "run": cmd_run}
+    handlers = {"plan": cmd_plan, "describe": cmd_describe, "run": cmd_run, "serve": cmd_serve}
     try:
         return handlers[args.command](args)
     except CrossBenchError as exc:

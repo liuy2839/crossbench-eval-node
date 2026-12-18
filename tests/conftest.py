@@ -187,6 +187,8 @@ class FakeGateway:
         self.prefix = TOOL_PREFIX[benchmark]
         self.fail_describe = fail_describe
         self.fail_policy = fail_policy
+        # 设置后，run 调用会等所有参与线程到齐（用来验证三节点同时被拉取）
+        self.run_barrier: Any = None
         self.describe_calls: list[dict[str, Any]] = []
         self.run_calls: list[dict[str, Any]] = []
         self.policy_starts = 0
@@ -345,6 +347,8 @@ class FakeGateway:
                 )
             if tool_id == f"{self.prefix}.benchmark.run":
                 self.run_calls.append(arguments)
+                if self.run_barrier is not None:
+                    self.run_barrier.wait(timeout=3.0)
                 inv_id = self._new_invocation("run")
                 self.invocations[inv_id] = {
                     "kind": "run",

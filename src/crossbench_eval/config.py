@@ -179,19 +179,26 @@ def load_config(path: str | Path) -> CrossBenchConfig:
     )
 
     # ---- cases：每个 case 必须同时具备三个节点绑定 ----
-    raw_cases = raw.get("cases")
+    cases = parse_cases(raw.get("cases"))
+
+    return CrossBenchConfig(
+        benchmarks=benchmarks, cases=cases, run=run_options, source_path=config_path
+    )
+
+
+def parse_cases(raw_cases: Any, *, where: str = "cases") -> list[CaseConfig]:
+    """校验 case 列表：每个 case 必须同时具备 robodojo/robotwin/libero 三绑定。"""
     if not isinstance(raw_cases, list) or not raw_cases:
-        raise ConfigError("cases 必须是非空列表")
+        raise ConfigError(f"{where} 必须是非空列表")
     cases: list[CaseConfig] = []
     seen_ids: set[str] = set()
     for index, raw_case in enumerate(raw_cases):
-        case = _require_mapping(raw_case, f"cases[{index}]")
+        slot = f"{where}[{index}]"
+        case = _require_mapping(raw_case, slot)
         unknown = sorted(set(case) - CASE_KEYS)
         if unknown:
-            raise ConfigError(
-                f"cases[{index}] 含不支持的键 {unknown}；只允许 {sorted(CASE_KEYS)}"
-            )
-        case_id = _require_str(case.get("id"), f"cases[{index}].id")
+            raise ConfigError(f"{slot} 含不支持的键 {unknown}；只允许 {sorted(CASE_KEYS)}")
+        case_id = _require_str(case.get("id"), f"{slot}.id")
         if case_id in seen_ids:
             raise ConfigError(f"case id 重复: {case_id!r}")
         if any(sep in case_id for sep in ("/", "\\", "..")):
@@ -199,7 +206,7 @@ def load_config(path: str | Path) -> CrossBenchConfig:
         seen_ids.add(case_id)
         description = case.get("description")
         if description is not None and not isinstance(description, str):
-            raise ConfigError(f"cases[{case_id}].description 必须是字符串")
+            raise ConfigError(f"{slot}.description 必须是字符串")
 
         missing = [b for b in BENCHMARKS if b not in case]
         if missing:
@@ -214,10 +221,7 @@ def load_config(path: str | Path) -> CrossBenchConfig:
             except ConfigError as exc:
                 raise ConfigError(f"case {case_id!r} 的 {bench} 绑定非法: {exc}") from exc
         cases.append(CaseConfig(case_id=case_id, bindings=bindings, description=description))
-
-    return CrossBenchConfig(
-        benchmarks=benchmarks, cases=cases, run=run_options, source_path=config_path
-    )
+    return cases
 
 
 __all__ = [
@@ -227,4 +231,5 @@ __all__ = [
     "CrossBenchConfig",
     "RunOptions",
     "load_config",
+    "parse_cases",
 ]
