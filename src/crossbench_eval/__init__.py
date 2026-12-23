@@ -1,8 +1,7 @@
 """跨基准评测节点（CrossBench Eval Node）。
 
-只做一件事：把每个 case 按 skill 信息流同时送进 RoboDojo / RoboTwin / LIBERO
-三个评测节点的 Gateway Tool API，拉回原始评测结果并落盘。不包含三个节点源码，
-不做结果口径统一。
+只做一件事：把每个 case 发给该组绑定的评测节点的 Gateway Tool API，拉回原始评测结果并落盘。不包含三个节点源码，
+按 Case 组汇总原生评测结果。
 """
 
 from __future__ import annotations

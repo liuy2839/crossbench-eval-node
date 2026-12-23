@@ -28,11 +28,10 @@ def test_load_valid_config_normalizes_bindings(tmp_path: Path, skill_trees: dict
     assert binding["init_state_ids"] == [0]
 
 
-def test_every_case_must_bind_all_three_benchmarks(
+def test_case_requires_at_least_one_binding(
     tmp_path: Path, skill_trees: dict[str, Path]
 ) -> None:
-    bad = default_case()
-    del bad["libero"]
+    bad = {"id": "empty"}
     path = write_config(tmp_path / "cb.yaml", skill_trees, cases=[bad])
     with pytest.raises(ConfigError, match="缺少评测节点绑定"):
         load_config(path)

@@ -195,6 +195,11 @@ def test_unsupported_checkpoint_profile_reported_as_lane_error(
     libero_entry = [e for e in outcome.summary["results"] if e["benchmark"] == "libero"][0]
     assert libero_entry["status"] == "error"
     assert "UnsupportedParadigmError" in libero_entry["error"]
+    raw = json.loads((outcome.run_dir / libero_entry["raw_file"]).read_text(encoding="utf-8"))
+    assert raw["error"] == libero_entry["error"]
+    assert raw["terminal_result"] is None
+    lane = json.loads((outcome.run_dir / "lanes/libero.json").read_text(encoding="utf-8"))
+    assert lane["cases"][0]["raw_file"] == libero_entry["raw_file"]
     assert fake_gateways["robodojo"].run_calls
 
 
@@ -273,3 +278,26 @@ def test_case_filter_still_dispatches_to_three_benchmarks(
     for benchmark in ("robodojo", "robotwin", "libero"):
         assert len(fake_gateways[benchmark].run_calls) == 1
     assert fake_gateways["robodojo"].run_calls[0]["task_ids"] == [1]
+
+
+def test_dispatch_only_bound_pairs(tmp_path, skill_trees, gateway_factory, fake_gateways):
+    first = default_case("pair")
+    del first["robodojo"]
+    second = {"id": "single", "libero": first["libero"]}
+    path = write_config(tmp_path / "cb.yaml", skill_trees, cases=[first, second])
+    runner = CrossBenchRunner(load_config(path), client_factory=gateway_factory)
+    assert set(runner.plan(["single"])["benchmarks"]) == {"libero"}
+    outcome = runner.run()
+    assert outcome.summary["complete"]
+    assert outcome.summary["counts"] == {"total": 3, "ok": 3, "error": 0}
+    groups = outcome.summary["by_case"]
+    assert set(groups["single"]) == {"libero"}
+    assert set(groups["pair"]) == {"libero", "robotwin"}
+    assert "success_rate" not in outcome.summary
+    for entry in outcome.summary["results"]:
+        assert groups[entry["case_id"]][entry["benchmark"]] == entry
+    assert set(outcome.lanes) == {"libero", "robotwin"}
+    assert not fake_gateways["robodojo"].run_calls
+    assert len(fake_gateways["robotwin"].run_calls) == 1
+    assert len(fake_gateways["libero"].run_calls) == 2
+    assert not (outcome.run_dir / "cases/single/robotwin.json").exists()

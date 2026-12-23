@@ -13,15 +13,14 @@
 - `POST /invocations/{id}/stop`          请求 stop（episode/case 边界生效）
 
 Tool：
-- `crossbench.benchmark.describe`（query）→ 三个评测节点实时能力快照 + skill 信息流
-- `crossbench.benchmark.run`（session）→ 一次跨基准评测：每个 case 同时送进
-  RoboDojo / RoboTwin / LIBERO 三个评测节点，原始返回落盘，不做口径统一
+- `crossbench.benchmark.describe`（query）→ 已配置评测节点实时能力快照 + skill 信息流
+- `crossbench.benchmark.run`（session）→ 一次跨基准评测：每个 case 只发给绑定的平台，原始返回落盘，按 Case 组汇总原生评测结果
 
 保留的便捷接口 `/v1/*`：
 
-- `GET  /health`             健康检查 + 三个节点的 skill/profile 信息
+- `GET  /health`             健康检查 + 已配置节点的 skill/profile 信息
 - `GET  /v1/plan`            离线派发计划
-- `POST /v1/describe`        预检：三个节点 tool context 与 describe 原始快照
+- `POST /v1/describe`        预检：已配置节点 tool context 与 describe 原始快照
 - `POST /v1/runs`            启动一次跨基准评测（后台执行，202 返回 run_id）
 - `GET  /v1/runs`            已提交 run 列表
 - `GET  /v1/runs/{run_id}`   run 状态
@@ -46,7 +45,6 @@ from . import __version__
 from .config import BenchmarkConfig, CrossBenchConfig, load_config, parse_cases
 from .errors import ConfigError, CrossBenchError
 from .gateway import GatewayClient, GatewayError
-from .paradigms import BENCHMARKS
 from .runner import CrossBenchRunner
 from .skills import load_skill_flow
 
@@ -71,7 +69,7 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
         "operation": "describe",
         "semantics": "query",
         "description": (
-            "Read the live capability snapshot of the three evaluation nodes "
+            "Read the live capability snapshot of the configured evaluation nodes "
             "(RoboDojo / RoboTwin / LIBERO) together with the skill-flow metadata "
             "the crossbench node adapts to. Query before planning a run."
         ),
@@ -91,8 +89,8 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
         "semantics": "session",
         "description": (
             "Run one cross-benchmark evaluation batch: every selected case is "
-            "evaluated simultaneously on RoboDojo / RoboTwin / LIBERO through "
-            "each node's Gateway Tool API; raw results are persisted un-unified. "
+            "evaluated only on its bound platforms through "
+            "each node's Gateway Tool API; summary.by_case groups native results by case and platform. "
             "Arguments may be omitted to evaluate the configured cases."
         ),
         "input_schema": {
@@ -160,9 +158,9 @@ class _NodeService:
             return benchmarks
         if not isinstance(profiles, dict):
             raise ConfigError("profiles 必须是 {benchmark: profile} object")
-        unknown = sorted(set(profiles) - set(BENCHMARKS))
+        unknown = sorted(set(profiles) - set(benchmarks))
         if unknown:
-            raise ConfigError(f"profiles 含未知 benchmark {unknown}；只允许 {list(BENCHMARKS)}")
+            raise ConfigError(f"profiles 含未知 benchmark {unknown}；只允许 {list(benchmarks)}")
         for name, profile in profiles.items():
             if not isinstance(profile, str) or not profile.strip():
                 raise ConfigError(f"profiles.{name} 必须是非空字符串")
@@ -213,7 +211,7 @@ class _NodeService:
                     "profile": self.config.benchmarks[name].profile,
                     "gateway_url": self.config.benchmarks[name].gateway_url,
                 }
-                for name in BENCHMARKS
+                for name in self.config.benchmarks
             ],
         }
 
@@ -238,7 +236,7 @@ class _NodeService:
             "endpoint_id": ENDPOINT_ID,
             "benchmarks": {},
         }
-        for benchmark in BENCHMARKS:
+        for benchmark in benchmarks:
             bench_cfg = benchmarks[benchmark]
             entry: dict[str, Any] = {
                 "benchmark": benchmark,
@@ -288,7 +286,7 @@ class _NodeService:
         if status == "stopped":
             return {"status": "stopped", "outputs": {**outputs, "status": "stopped"}}
         if status == "failed" or not summary or not summary.get("complete"):
-            message = entry.get("error") or "部分 case/benchmark 未拉到终态结果"
+            message = entry.get("error") or "部分 case/benchmark 未取得有效的终态结果"
             return {
                 "status": "failed",
                 "outputs": {**outputs, "status": "failed"},
@@ -358,7 +356,7 @@ class _NodeService:
                     "skill_root": str(self.config.benchmarks[name].skill_root),
                     "gateway_url": self.config.benchmarks[name].gateway_url,
                 }
-                for name in BENCHMARKS
+                for name in self.config.benchmarks
             ],
             "configured_cases": [case.case_id for case in self.config.cases],
         }
@@ -386,7 +384,7 @@ class _NodeService:
         if inline_cases is not None:
             if not isinstance(inline_cases, list):
                 raise ConfigError("cases 必须是 case 对象列表")
-            cases_for_cfg = parse_cases(inline_cases, where="cases")
+            cases_for_cfg = parse_cases(inline_cases, available=benchmarks)
         elif case_ids is not None:
             if not isinstance(case_ids, list) or not case_ids:
                 raise ConfigError("case_ids 必须是非空字符串列表")

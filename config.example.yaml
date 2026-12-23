@@ -5,8 +5,8 @@
 #   python -m crossbench_eval describe -c config.yaml
 #   python -m crossbench_eval run      -c config.yaml
 #
-# 三个评测节点（RoboDojo / RoboTwin / LIBERO）需要先在能访问其 Gateway 的机器上
-# 由 PAOS 启动；把三个基准 skill 制品解包到本配置同目录的 skills/ 下（或改下面的
+# 所选评测节点需要先在能访问其 Gateway 的机器上
+# 由 PAOS 启动；把所选基准 skill 制品解包到本配置同目录的 skills/ 下（或改下面的
 # skill_root 路径）。本节点只通过各自的 Forge Gateway HTTP Tool API 拉取评测，
 # 不包含、不复制节点源码。
 schema_version: "0.1"
@@ -56,7 +56,7 @@ run:
   stop_grace_s: 60.0
   result_wait_s: 30.0
 
-# 每一个 case 都必须同时包含 robodojo / robotwin / libero 三个绑定。
+# 每组至少绑定一个已配置的平台。未安装的平台可从 benchmarks 和所有 case 中删去。
 # 各节点范式不同，参数按节点条件写死：
 # - robodojo: task_ids / init_state_ids / num_runs / max_steps / seed（无 suite；suite 不能 run 时切换，
 #             写 suite 只与节点当前 suite 做一致性校验）
@@ -79,10 +79,7 @@ cases:
       init_state_ids: [0]
 
   - id: case_002
-    description: 第二条 case 示例；每个 case 都同时进三个评测节点
-    robodojo:
-      task_ids: [1]
-      init_state_ids: [0]
+    description: 双平台示例，仅派发给 RoboTwin 和 LIBERO
     robotwin:
       suite: robotwin
       task_ids: [1]

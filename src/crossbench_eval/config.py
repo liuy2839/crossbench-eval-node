@@ -1,14 +1,14 @@
 """配置加载与校验。
 
-一个跨基准评测配置 = 三个评测节点的 skill 信息 + 一份 case 列表。
-每个 case **必须同时包含** robodojo / robotwin / libero 三个绑定，缺一个直接报错。
+一个跨基准评测配置 = 已配置节点的 skill 信息 + 一份 case 列表。
+每个 case 至少绑定一个已配置的平台。
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Collection
 
 import yaml
 
@@ -109,17 +109,16 @@ def load_config(path: str | Path) -> CrossBenchConfig:
             f"schema_version={version!r} 不受支持；本版本支持 {CONFIG_SCHEMA_VERSION!r}"
         )
 
-    # ---- benchmarks：三个节点都必须配置 ----
+    # ---- benchmarks：按需声明平台 ----
     raw_benchmarks = _require_mapping(raw.get("benchmarks"), "benchmarks")
     unknown_bench = sorted(set(raw_benchmarks) - set(BENCHMARKS))
     if unknown_bench:
         raise ConfigError(f"benchmarks 含未知节点 {unknown_bench}；只支持 {list(BENCHMARKS)}")
-    missing_bench = [b for b in BENCHMARKS if b not in raw_benchmarks]
-    if missing_bench:
-        raise ConfigError(f"benchmarks 缺少节点配置: {missing_bench}")
+    if not raw_benchmarks:
+        raise ConfigError("benchmarks 至少需要一个节点配置")
 
     benchmarks: dict[str, BenchmarkConfig] = {}
-    for name in BENCHMARKS:
+    for name in raw_benchmarks:
         entry = _require_mapping(raw_benchmarks[name], f"benchmarks.{name}")
         unknown = sorted(set(entry) - BENCHMARK_CONFIG_KEYS)
         if unknown:
@@ -178,16 +177,18 @@ def load_config(path: str | Path) -> CrossBenchConfig:
         ),
     )
 
-    # ---- cases：每个 case 必须同时具备三个节点绑定 ----
-    cases = parse_cases(raw.get("cases"))
+    # ---- cases：仅校验实际绑定的平台 ----
+    cases = parse_cases(raw.get("cases"), available=benchmarks)
 
     return CrossBenchConfig(
         benchmarks=benchmarks, cases=cases, run=run_options, source_path=config_path
     )
 
 
-def parse_cases(raw_cases: Any, *, where: str = "cases") -> list[CaseConfig]:
-    """校验 case 列表：每个 case 必须同时具备 robodojo/robotwin/libero 三绑定。"""
+def parse_cases(
+    raw_cases: Any, *, available: Collection[str] = BENCHMARKS, where: str = "cases"
+) -> list[CaseConfig]:
+    """校验 case 列表：每组至少绑定一个已配置的平台。"""
     if not isinstance(raw_cases, list) or not raw_cases:
         raise ConfigError(f"{where} 必须是非空列表")
     cases: list[CaseConfig] = []
@@ -208,14 +209,14 @@ def parse_cases(raw_cases: Any, *, where: str = "cases") -> list[CaseConfig]:
         if description is not None and not isinstance(description, str):
             raise ConfigError(f"{slot}.description 必须是字符串")
 
-        missing = [b for b in BENCHMARKS if b not in case]
+        selected = [name for name in BENCHMARKS if name in case]
+        if not selected:
+            raise ConfigError(f"case {case_id!r} 缺少评测节点绑定，至少选择一个平台")
+        missing = [name for name in selected if name not in available]
         if missing:
-            raise ConfigError(
-                f"case {case_id!r} 缺少评测节点绑定 {missing}；"
-                "每个 case 必须同时放入三个评测节点"
-            )
+            raise ConfigError(f"case {case_id!r} 缺少节点配置: {missing}")
         bindings: dict[str, dict[str, Any]] = {}
-        for bench in BENCHMARKS:
+        for bench in selected:
             try:
                 bindings[bench] = validate_binding_static(bench, case[bench])
             except ConfigError as exc:
