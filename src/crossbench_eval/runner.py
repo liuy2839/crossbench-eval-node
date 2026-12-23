@@ -1,18 +1,18 @@
-"""跨基准拉取框架：三个评测节点并行，每个 case 同时送进三个节点。
+"""跨基准拉取框架：按 case 绑定并行调度。
 
 执行模型
 --------
-- 每个 benchmark 一条 lane（线程），三条 lane 同时跑。
+- 每个 benchmark 一条 lane（线程），仅为本批次选中的平台创建 lane。
 - 每条 lane：读 skill 信息流 → 按需启动 policy Session 并等到 running →
   逐个 case：describe（Query）→ run（Session）→ 轮询到终态 → 取原始 result 落盘。
-- 每个 case 的绑定必须同时含三个节点；结果原样保存，不做跨基准统一。
+- 每个 case 只发给绑定的平台；原始记录保留，结果按 Case 组汇总。
 
 保存结构（<output_dir>/<run_id>/）
 - manifest.json                 本次 run 的配置/输入快照
 - capabilities/<bench>/<key>.json  describe 原始返回（按 describe 参数缓存）
 - cases/<case_id>/<benchmark>.json 该节点返回的 run 原始记录
 - lanes/<benchmark>.json        该 lane 的 skill 信息流、状态与错误
-- summary.json                  逐 (case, benchmark) 拉取状态索引（非统一结果）
+- summary.json                  按 Case 组汇总的评测结果和调度记录
 """
 
 from __future__ import annotations
@@ -31,7 +31,8 @@ from typing import Any, Callable
 from .config import BenchmarkConfig, CaseConfig, CrossBenchConfig, load_config
 from .errors import ConfigError, CrossBenchError
 from .gateway import GatewayClient, GatewayError
-from .paradigms import BENCHMARKS, build_describe_arguments, build_run_arguments
+from .paradigms import build_describe_arguments, build_run_arguments
+from .results import summarize_cases, summary_entry
 from .skills import SkillFlow, load_skill_flow
 
 TERMINAL_PHASES = frozenset(("completed", "failed", "cancelled", "stopped", "unknown"))
@@ -112,8 +113,13 @@ class CrossBenchRunner:
             gateway_url=bench_cfg.gateway_url,
         )
 
-    def _flows(self) -> dict[str, SkillFlow]:
-        return {benchmark: self._load_flow(benchmark) for benchmark in BENCHMARKS}
+    def _group_by_benchmark(self, cases: list[CaseConfig]) -> dict[str, list[CaseConfig]]:
+        groups: dict[str, list[CaseConfig]] = {}
+        for benchmark in self.config.benchmarks:
+            selected = [case for case in cases if benchmark in case.bindings]
+            if selected:
+                groups[benchmark] = selected
+        return groups
 
     def _select_cases(self, case_ids: list[str] | None) -> list[CaseConfig]:
         if not case_ids:
@@ -129,12 +135,12 @@ class CrossBenchRunner:
 
     def plan(self, case_ids: list[str] | None = None) -> dict[str, Any]:
         """离线预览：读 skill 信息流 + 按硬编码范式生成每个 case 的派发参数。"""
-        flows = self._flows()
         cases = self._select_cases(case_ids)
+        flows = {name: self._load_flow(name) for name in self._group_by_benchmark(cases)}
         dispatch: list[dict[str, Any]] = []
         for case in cases:
             per_bench: dict[str, Any] = {}
-            for benchmark in BENCHMARKS:
+            for benchmark in case.bindings:
                 flow = flows[benchmark]
                 bench_cfg = self.config.benchmarks[benchmark]
                 binding = case.bindings[benchmark]
@@ -154,18 +160,17 @@ class CrossBenchRunner:
             dispatch.append({"case_id": case.case_id, "benchmarks": per_bench})
         return {
             "schema_version": SCHEMA_VERSION,
-            "benchmarks": {benchmark: flows[benchmark].to_dict() for benchmark in BENCHMARKS},
+            "benchmarks": {name: flow.to_dict() for name, flow in flows.items()},
             "cases": dispatch,
         }
 
     # ------------------------------------------------------------------ describe
 
     def describe(self) -> dict[str, Any]:
-        """预检：对三个节点查 tool context + 调一次默认 describe，返回原始结果。"""
-        flows = self._flows()
+        """预检：对已配置节点查 tool context + 调一次默认 describe，返回原始结果。"""
         report: dict[str, Any] = {}
-        for benchmark in BENCHMARKS:
-            flow = flows[benchmark]
+        for benchmark in self.config.benchmarks:
+            flow = self._load_flow(benchmark)
             tool_ids = [flow.describe_tool, flow.run_tool]
             if flow.policy_tool:
                 tool_ids.append(flow.policy_tool)
@@ -195,6 +200,7 @@ class CrossBenchRunner:
         stop_event: threading.Event | None = None,
     ) -> RunOutcome:
         cases = self._select_cases(case_ids)
+        groups = self._group_by_benchmark(cases)
         if run_id is None:
             run_id = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + uuid.uuid4().hex[:8]
         run_dir = self.config.run.output_dir / run_id
@@ -214,7 +220,7 @@ class CrossBenchRunner:
                         "gateway_url": cfg.gateway_url,
                         "defaults": cfg.defaults,
                     }
-                    for name, cfg in self.config.benchmarks.items()
+                    for name, cfg in self.config.benchmarks.items() if name in groups
                 },
                 "run_options": {
                     "poll_interval_s": self.config.run.poll_interval_s,
@@ -234,17 +240,17 @@ class CrossBenchRunner:
                 ],
             },
         )
-        self._emit(f"[run {run_id}] starting {len(cases)} case(s) on 3 benchmarks → {run_dir}")
+        self._emit(f"[run {run_id}] starting {len(cases)} case(s) on {len(groups)} benchmarks → {run_dir}")
 
         lanes: dict[str, LaneOutcome] = {}
-        with ThreadPoolExecutor(max_workers=3, thread_name_prefix="crossbench") as pool:
+        with ThreadPoolExecutor(max_workers=len(groups), thread_name_prefix="crossbench") as pool:
             futures = {
                 benchmark: pool.submit(
-                    self._run_lane, benchmark, cases, run_dir, run_id, stop_event
+                    self._run_lane, benchmark, selected, run_dir, run_id, stop_event
                 )
-                for benchmark in BENCHMARKS
+                for benchmark, selected in groups.items()
             }
-            for benchmark in BENCHMARKS:
+            for benchmark in groups:
                 lanes[benchmark] = futures[benchmark].result()
 
         summary = self._assemble_summary(run_id, started_at, cases, lanes)
@@ -278,7 +284,9 @@ class CrossBenchRunner:
             lane_error = f"{type(exc).__name__}: {exc}"
             self._emit(f"[{benchmark}] skill 信息流加载失败: {lane_error}")
             for case in cases:
-                records.append(self._error_record(case.case_id, benchmark, flow, lane_error))
+                record = self._error_record(case.case_id, benchmark, flow, lane_error)
+                self._write_raw_record(run_dir, record)
+                records.append(record)
                 done_case_ids.add(case.case_id)
             self._write_lane_files(benchmark, flow, capabilities, records, lane_error, run_dir)
             return LaneOutcome(benchmark, flow, lane_error, capabilities, records)
@@ -618,7 +626,7 @@ class CrossBenchRunner:
                         phase="unknown",
                         snapshot=snapshot,
                         result_data=None,
-                        timed_out=stop_requested,
+                        timed_out=timed_out,
                         error=f"status 查询连续失败: {exc}",
                     )
                 self._emit(f"[{case_id}][{benchmark}] status 查询失败({consecutive_errors}): {exc}")
@@ -629,7 +637,7 @@ class CrossBenchRunner:
                     phase=str(phase),
                     snapshot=snapshot,
                     result_data=result_data,
-                    timed_out=stop_requested,
+                    timed_out=timed_out,
                     error=result_error,
                 )
             now = time.monotonic()
@@ -646,7 +654,7 @@ class CrossBenchRunner:
                     f"[{case_id}][{benchmark}] {reason}，请求 stop inv={invocation_id}"
                 )
                 stop_requested = True
-                timed_out = True
+                timed_out = not stop_triggered
                 try:
                     client.stop_session(invocation_id)
                 except GatewayError as exc:
@@ -657,7 +665,7 @@ class CrossBenchRunner:
                     phase=str(phase) if phase else "unknown",
                     snapshot=snapshot,
                     result_data=None,
-                    timed_out=True,
+                    timed_out=timed_out,
                     error=f"请求 stop 后 {stop_grace}s 内未进入终态",
                 )
             time.sleep(poll_s)
@@ -732,8 +740,7 @@ class CrossBenchRunner:
     ) -> dict[str, Any]:
         entries: list[dict[str, Any]] = []
         lanes_meta: dict[str, Any] = {}
-        for benchmark in BENCHMARKS:
-            lane = lanes[benchmark]
+        for benchmark, lane in lanes.items():
             lanes_meta[benchmark] = {
                 "lane_error": lane.lane_error,
                 "skill_flow": lane.flow.to_dict() if lane.flow is not None else None,
@@ -741,51 +748,19 @@ class CrossBenchRunner:
             }
             by_case = {record["case_id"]: record for record in lane.records}
             for case in cases:
+                if benchmark not in case.bindings:
+                    continue
                 record = by_case.get(case.case_id) or self._error_record(
                     case.case_id, benchmark, lane.flow, lane.lane_error or "lane 未返回该 case"
                 )
-                entries.append(self._summary_entry(case.case_id, benchmark, record))
-        question = {(e["case_id"], e["benchmark"]) for e in entries}
-        expected = {(case.case_id, benchmark) for case in cases for benchmark in BENCHMARKS}
-        missing = sorted(expected - question)
-        ok_count = sum(1 for entry in entries if entry["status"] == "ok")
+                entries.append(summary_entry(case.case_id, benchmark, record))
         return {
             "schema_version": SCHEMA_VERSION,
             "run_id": run_id,
             "started_at": started_at,
             "finished_at": _utc_iso(),
-            "complete": bool(entries) and ok_count == len(expected) and not missing,
-            "counts": {"total": len(expected), "ok": ok_count, "error": len(expected) - ok_count},
-            "missing": [{"case_id": c, "benchmark": b} for c, b in missing],
             "lanes": lanes_meta,
-            "results": entries,
-            "note": (
-                "每条结果保留对应评测节点的原始返回（terminal_result 原样落盘），"
-                "本节点不做跨基准口径统一或重新判分。"
-            ),
-        }
-
-    @staticmethod
-    def _summary_entry(case_id: str, benchmark: str, record: dict[str, Any]) -> dict[str, Any]:
-        terminal_result = record.get("terminal_result")
-        outputs: dict[str, Any] | None = None
-        if isinstance(terminal_result, dict):
-            result_obj = terminal_result.get("result")
-            if isinstance(result_obj, dict) and isinstance(result_obj.get("outputs"), dict):
-                outputs = result_obj["outputs"]
-        ok = record.get("error") is None and isinstance(terminal_result, dict)
-        return {
-            "case_id": case_id,
-            "benchmark": benchmark,
-            "status": "ok" if ok else "error",
-            "invocation_id": record.get("invocation_id"),
-            "terminal_phase": record.get("terminal_phase"),
-            "batch_status": outputs.get("status") if outputs else None,
-            "completed_episodes": outputs.get("completed_episodes") if outputs else None,
-            "total_episodes": outputs.get("total_episodes") if outputs else None,
-            "timed_out": bool(record.get("timed_out")),
-            "raw_file": record.get("raw_file"),
-            "error": record.get("error"),
+            **summarize_cases(cases, entries),
         }
 
 

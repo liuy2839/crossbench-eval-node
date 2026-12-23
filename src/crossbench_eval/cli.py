@@ -32,9 +32,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="crossbench-eval",
         description=(
-            "跨基准评测节点：按三个 skill 的信息流同时拉取 RoboDojo / RoboTwin / "
-            "LIBERO 三个评测节点的 Tool API。每个 case 同时进三个节点，原始结果落盘，"
-            "不做口径统一。"
+            "跨基准评测节点：支持 RoboDojo / RoboTwin / "
+            "LIBERO 三个评测节点的 Tool API。每组只派发到绑定的平台，原始结果落盘，"
+            "按 Case 组汇总原生评测结果。"
         ),
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -51,7 +51,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="只预览指定 case（可重复）；缺省全部 case",
     )
 
-    p_describe = sub.add_parser("describe", help="预检：查询三个节点的 tool context 与 describe 快照")
+    p_describe = sub.add_parser("describe", help="预检：查询已配置节点的 tool context 与 describe 快照")
     _add_common(p_describe)
     p_describe.add_argument(
         "-o",
@@ -60,7 +60,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="可选：把原始 describe 报告写到该 JSON 文件",
     )
 
-    p_run = sub.add_parser("run", help="执行跨基准拉取：三个节点并行，每个 case 都进三个节点")
+    p_run = sub.add_parser("run", help="执行跨基准拉取：仅并行调用各组绑定的平台")
     _add_common(p_run)
     p_run.add_argument(
         "--case",
@@ -68,7 +68,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         dest="case_ids",
         metavar="CASE_ID",
-        help="只运行指定 case（可重复）；缺省全部 case。仍然会同时进三个评测节点",
+        help="只运行指定 case（可重复）；缺省全部 case",
     )
 
     p_serve = sub.add_parser(

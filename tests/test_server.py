@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import httpx
+import yaml
 
 from conftest import default_case, write_config
 from crossbench_eval.config import load_config
@@ -154,8 +155,7 @@ def test_inline_case_missing_benchmark_binding_is_400(
     tmp_path: Path, skill_trees: dict[str, Path], gateway_factory
 ) -> None:
     path = write_config(tmp_path / "cb.yaml", skill_trees)
-    bad_case = default_case("bad_001")
-    del bad_case["libero"]
+    bad_case = {"id": "bad_001"}
     with running_server(load_config(path), gateway_factory) as (client, _logs):
         response = client.post("/v1/runs", json={"cases": [bad_case]})
         assert response.status_code == 400
@@ -296,6 +296,16 @@ def test_paos_tool_api_describe_and_run_session(
         assert outputs["counts"] == {"total": 3, "ok": 3, "error": 0}
         assert len(outputs["summary"]["results"]) == 3
         run_dir = Path(outputs["run_dir"])
+        on_disk = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
+        assert on_disk == outputs["summary"]
+        group = on_disk["by_case"]["case_001"]
+        assert set(group) == {"robodojo", "robotwin", "libero"}
+        for entry in group.values():
+            raw = json.loads((run_dir / entry["raw_file"]).read_text(encoding="utf-8"))
+            native = raw["terminal_result"]["result"]["outputs"]
+            assert entry["batch_run_id"] == native["run_id"]
+            assert entry["success_rate"] == native["success_rate"]
+            assert entry["result_file"] == native["result_file"]
         assert (run_dir / "cases" / "case_001" / "robodojo.json").is_file()
         for benchmark in ("robodojo", "robotwin", "libero"):
             if benchmark == "libero":
@@ -398,7 +408,82 @@ def test_paos_tool_api_stop_running_session(
         assert result_data["result"]["status"] == "stopped"
         assert result_data["result"]["outputs"]["status"] == "stopped"
 
+        outputs = result_data["result"]["outputs"]
+        for entry in outputs["summary"]["results"]:
+            assert entry["timed_out"] is False
+            raw = json.loads((Path(outputs["run_dir"]) / entry["raw_file"]).read_text(encoding="utf-8"))
+            assert raw["timed_out"] is False
+
         # 已终态后再 stop 返回 terminal
         again = client.post(f"/invocations/{invocation_id}/stop")
         assert again.status_code == 202
         assert again.json()["data"]["stop_status"] == "terminal"
+
+
+def test_http_only_configured_platforms(tmp_path, skill_trees, fake_gateways, gateway_factory):
+    pair = default_case("pair")
+    del pair["robodojo"]
+    path = write_config(tmp_path / "cb.yaml", skill_trees, cases=[pair])
+    raw = yaml.safe_load(path.read_text())
+    del raw["benchmarks"]["robodojo"]
+    path.write_text(yaml.safe_dump(raw))
+    with running_server(load_config(path), gateway_factory) as (client, _logs):
+        assert set(client.post("/v1/describe", json={}).json()["data"]) == {"libero", "robotwin"}
+        for body in ({"cases": [default_case()]}, {"profiles": {"robodojo": "vlm"}}):
+            assert client.post("/v1/runs", json=body).status_code == 400
+        created = client.post("/v1/runs", json={"cases": [pair]})
+        assert created.status_code == 202
+        result = _wait_run(client, created.json()["data"]["run_id"])
+        assert result["counts"] == {"total": 2, "ok": 2, "error": 0}
+        assert not fake_gateways["robodojo"].run_calls
+
+
+def test_failed_dispatch_keeps_other_platform_results(tmp_path, skill_trees, fake_gateways, gateway_factory):
+    fake_gateways["robotwin"].fail_describe = True
+    path = write_config(tmp_path / "cb.yaml", skill_trees)
+    with running_server(load_config(path), gateway_factory) as (client, _logs):
+        started = client.post("/tools/crossbench.benchmark.run:invoke", json={"arguments": {}})
+        inv_id = started.json()["data"]["invocation_id"]
+        assert _wait_invocation(client, inv_id)["phase"] == "failed"
+        result = client.get(f"/invocations/{inv_id}/result").json()["data"]["result"]
+        assert result["status"] == "failed"
+        summary = result["outputs"]["summary"]
+        assert summary["complete"] is False
+        group = summary["by_case"]["case_001"]
+        assert group["robotwin"]["status"] == "error"
+        assert group["robotwin"]["success_rate"] is None
+        assert group["libero"]["success_rate"] == 1.0
+        assert group["robodojo"]["batch_status"] == "succeeded"
+
+
+def test_invalid_outputs_fail_dispatch_but_keep_raw_and_peers(
+    tmp_path, skill_trees, fake_gateways, gateway_factory, monkeypatch
+):
+    gateway = fake_gateways["libero"]
+    handle = gateway.handle
+
+    def malformed(request):
+        response = handle(request)
+        if request.url.path.endswith("/result") and response.status_code == 200:
+            payload = response.json()
+            payload["data"]["result"]["outputs"] = {}
+            return httpx.Response(200, json=payload)
+        return response
+
+    monkeypatch.setattr(gateway, "handle", malformed)
+    path = write_config(tmp_path / "cb.yaml", skill_trees)
+    with running_server(load_config(path), gateway_factory) as (client, _logs):
+        started = client.post("/tools/crossbench.benchmark.run:invoke", json={"arguments": {}})
+        inv_id = started.json()["data"]["invocation_id"]
+        assert _wait_invocation(client, inv_id)["phase"] == "failed"
+        result = client.get(f"/invocations/{inv_id}/result").json()["data"]["result"]
+        assert result["status"] == "failed"
+        outputs = result["outputs"]
+        assert outputs["counts"] == {"total": 3, "ok": 2, "error": 1}
+        group = outputs["summary"]["by_case"]["case_001"]
+        assert group["libero"]["status"] == "error"
+        assert "success_rate" in group["libero"]["error"]
+        assert group["robotwin"]["success_rate"] == 1.0
+        raw_path = Path(outputs["run_dir"]) / group["libero"]["raw_file"]
+        raw = json.loads(raw_path.read_text(encoding="utf-8"))
+        assert raw["terminal_result"]["result"]["outputs"] == {}
