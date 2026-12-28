@@ -196,6 +196,7 @@ class FakeGateway:
         self.invocations: dict[str, dict[str, Any]] = {}
         self._counter = 0
         self._run_complete_after_polls = 2
+        self.success_rate = 1.0
 
     # ---- capabilities ----
     def _tasks(self) -> list[dict[str, Any]]:
@@ -443,7 +444,7 @@ class FakeGateway:
                             "status": "succeeded",
                             "completed_episodes": total,
                             "total_episodes": total,
-                            "success_rate": 1.0,
+                            "success_rate": self.success_rate,
                             "result_file": f"/remote/{self.benchmark}/{inv_id}.json",
                             "failure_summary": None,
                         },

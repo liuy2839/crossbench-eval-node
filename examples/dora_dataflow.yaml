@@ -1,0 +1,50 @@
+# 跨基准评测节点的 Dora 示例数据流：一个 PAOS Gateway + 一个 ToolEndpoint provider。
+#
+# 前置条件：
+#   - 三个评测节点（RoboDojo / RoboTwin / LIBERO）已由 PAOS 启动，且各自的 Gateway
+#     HTTP Tool API 可达；本节点只通过它们的 Gateway 拉取，不导入评测节点源码。
+#   - configs/crossbench.yaml 的 benchmarks.*.gateway_url（或 skill.yaml 默认地址）
+#     指向真实可达地址，skill_root 下已解包对应评测 skill 制品。
+#
+# 用法：
+#   1. 在仓库根目录（或打包后的 Node 根目录）确认 configs/crossbench.yaml 与
+#      configs/gateway.yaml 已按部署环境改好；
+#   2. gateway 节点 args 的 --config 指向 configs/gateway.yaml；若按 PAOS profile
+#      目录布局运行，也可把两个 YAML 放到工作目录再用 gateway.yaml / crossbench.yaml；
+#   3. 把 crossbench 节点的 path 换成实际 Python 或打包后的
+#      <NODE_ROOT>/operator-crossbench-eval（PAOS Node 制品，见 docs/paos-integration.md）；
+#   4. 在仓库根目录执行：dora run examples/dora_dataflow.yaml
+#
+# 路由关系（与 configs/gateway.yaml 的 tools.providers 对应）：
+#   gateway.crossbench_tool_in  ← crossbench.tool_out
+#   crossbench.tool_in          ← gateway.crossbench_tool_out
+# 外部 agent / 编排层通过 HTTP 调用 gateway（默认 http://127.0.0.1:19040）的
+# /tools、/tools/{tool_id}:invoke、/invocations/{id}、/invocations/{id}/result、
+# /invocations/{id}/stop；Long-running run 以 session 形式受理后由 gateway 轮询
+# provider 的 status/result。
+nodes:
+  - id: gateway
+    path: ${FORGE_RUNTIME_BIN}/gateway
+    args: --config configs/gateway.yaml
+    inputs:
+      tick: dora/timer/millis/50
+      crossbench_tool_in:
+        source: crossbench/tool_out
+        queue_size: 32
+    outputs:
+      - tool_response
+      - crossbench_tool_out
+
+  - id: crossbench
+    # 源码环境示例：<CROSSBENCH_ENV>/bin/python
+    # 打包后的 PAOS Node 示例：<NODE_ROOT>/operator-crossbench-eval
+    path: <CROSSBENCH_ENV>/bin/python
+    args: -m crossbench_eval dora --config configs/crossbench.yaml
+    inputs:
+      # 心跳：驱动 endpoint.register 周期性续租约与 outbox 刷新
+      tick: dora/timer/millis/50
+      tool_in:
+        source: gateway/crossbench_tool_out
+        queue_size: 32
+    outputs:
+      - tool_out

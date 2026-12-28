@@ -11,6 +11,10 @@ class ConfigError(CrossBenchError):
     """配置文件不合法。"""
 
 
+class EvaluationError(ConfigError):
+    """评估观测或评估设计不合法。"""
+
+
 class SkillInfoError(CrossBenchError):
     """skill 制品元数据缺失或与硬编码范式不一致。"""
 

@@ -2,9 +2,13 @@
 
 用于 RSI 研究的**跨基准评测节点**：评测对象是**一个 RSI skill / 一个策略**，
 支持在 RoboDojo / RoboTwin / LIBERO 中按组选择评测平台。每组可绑定一到三个平台。
-各平台并行处理各自的任务，原始结果原样落盘，**按 Case 组汇总各平台原生结果**。调用方式支持 CLI（`plan/describe/run`）
-与 HTTP 服务（`serve`：对外暴露 PAOS Forge Tool API，与拉取普通单个评测节点的
-方式一致）。
+各平台并行处理各自的任务，原始结果原样落盘，**按 Case 组汇总各平台原生结果**；并内置
+**自进化经验跨任务泛化评估**结果处理层（ZTG / ΔAUC / FPG / FT / EEG_τ / 共同区间加速 /
+LTG / LTG 矩阵 / S_logic），把带分支与预算标注的评测结果处理成逐任务对指标与总的效果评估。
+调用方式支持 CLI（`plan/describe/run/evaluate/dora`）、HTTP 服务（`serve`：对外暴露 PAOS
+Forge Tool API，与拉取普通单个评测节点的方式一致），以及 Dora 对接层（作为 PAOS
+Forge ToolEndpoint provider 接入 PAOS Gateway，配套 `gateway.yaml`、示例 dataflow 与
+`node.json` / bundle 打包脚本）。
 
 本仓库**不包含**三个基准评测节点的源码、二进制或权重。三个基准节点各自是一个
 PAOS Skill 制品（`robodojo-0.4.14` / `robotwin-benchmark-0.4.16` / `libero-0.5.16`）；
@@ -28,6 +32,10 @@ PAOS Skill 制品（`robodojo-0.4.14` / `robotwin-benchmark-0.4.16` / `libero-0.
   两组一起运行时，汇总应有 3 + 2 = 5 条记录。仅运行第二组时不会向 RoboDojo 发请求。
 - **统一结果格式**：每个 (case, benchmark) 的终端返回原样保存；`summary.json`
   按 Case 组展示各平台结果，保留原生分数。
+- **结果处理指标层（评估体系）**：原生汇总不变；额外的评估层按
+  《具身智能体自进化经验的跨任务泛化评估》把带分支/预算标注的观测整理成冷启动、
+  逻辑匹配、逻辑错配三条学习曲线，计算 ZTG、ΔAUC、FPG、FT、EEG_τ、共同区间加速、
+  LTG、LTG 矩阵与 S_logic，并汇总为总的效果评估（`overall`）。
 
 ```text
               config.yaml（已配置平台的元数据 + cases；同一被测策略）
@@ -73,6 +81,9 @@ PAOS Skill 制品（`robodojo-0.4.14` / `robotwin-benchmark-0.4.16` / `libero-0.
 6. `runner.py`：轮询 Session 到终态，原始返回原样写入
    `cases/<case_id>/<benchmark>.json`。
 7. `results.py` 提取原生字段并按 Case 组汇总，由 `runner.py` 写入 `summary.json`。
+8. `evaluation.py` + `metrics.py`：带 evaluation 标注的 run 把原生 success_rate 记为
+   评估观测（追加式台账）；`evaluate` / `crossbench.evaluation.report` 按评估体系
+   计算逐任务对指标与总的效果评估。
 
 ## 目录
 
@@ -84,11 +95,28 @@ src/crossbench_eval/
 ├── config.py       配置/case 校验：每个 case 至少绑定一个已配置平台
 ├── runner.py       按平台并行拉取、轮询终态、原始结果落盘
 ├── results.py      提取七个原生字段、按 Case 组汇总
-├── server.py       PAOS Forge Tool API（describe/run/status/result/stop）+ /v1 便捷接口
-└── cli.py          plan / describe / run / serve 四个命令
-config.example.yaml 配置模板（skill_root 为相对配置文件的 skills/...）
-tests/              单测（fake gateway，不连真实节点）
-scripts/check.sh    纯逻辑自检
+├── evaluation.py   评估观测台账（run 结果 → 带分支/预算标注的观测，追加落盘）
+├── metrics.py      自进化经验跨任务泛化评估指标与总的效果评估报告
+├── dora/           Dora / PAOS 接入层
+│   ├── config.py     共享 YAML 的 dora: 段（endpoint、端口、并发、续租）
+│   ├── messages.py   Forge ToolEndpoint Wire Protocol 编解码与严格载荷校验
+│   ├── runtime.py    provider 状态机（query 工作线程、session 生命周期/控制）
+│   └── main.py       Dora 事件循环与 --check-config
+├── server.py       PAOS Forge Tool API（describe/run/report/status/result/stop）+ /v1 便捷接口
+└── cli.py          plan / describe / run / serve / evaluate / dora 六个命令
+config.example.yaml 配置模板（skill_root 为相对配置文件的 skills/...；含 dora: 段）
+configs/
+├── crossbench.yaml 节点默认配置（benchmarks/run/cases + dora: 段，路径相对 configs/）
+└── gateway.yaml    PAOS Gateway 配置（3 个 Tool specs + crossbench provider 路由）
+examples/dora_dataflow.yaml  示例数据流（gateway + crossbench provider）
+docs/paos-integration.md     Dora / PAOS 接入、协议映射与 Node 打包说明
+node.json           PAOS Node 清单（operator-crossbench-eval）
+tests/              单测（fake gateway / FakeNode，不连真实节点或 Dora）
+scripts/
+├── check.sh        纯逻辑自检
+├── build_bundle.sh Linux x86_64 Node bundle 打包（PyInstaller + glibc 校验）
+├── entrypoint.py   Node 入口（含 --bundle-selfcheck）
+└── verify_bundle.py PRM directory_tar_gz 布局校验
 ```
 
 ## 安装（任意机器，Windows / Linux / macOS）
@@ -102,6 +130,13 @@ python -m venv .venv
 # Linux/macOS: source .venv/bin/activate      Windows: .venv\Scripts\activate
 pip install -e .              # 或 pip install .；自检需 pip install -e ".[dev]"
 crossbench-eval --version     # 也可以用 python -m crossbench_eval --version
+```
+
+Dora / PAOS provider 与 Node 打包额外依赖（`dora-rs`、`forge-msgs`、`pyarrow`）：
+
+```bash
+pip install -e ".[dora]"
+python -m crossbench_eval dora --config configs/crossbench.yaml --check-config
 ```
 
 以下示例用 `python -m crossbench_eval`，安装后等价于 `crossbench-eval` 命令。
@@ -144,9 +179,19 @@ python -m crossbench_eval run -c config.yaml
 
 # 只跑部分 case（按组内绑定派发）
 python -m crossbench_eval run -c config.yaml --case case_001
+
+# 带评估观测标注跑一次（run 完成后把原生 success_rate 记入 evaluation 台账）
+python -m crossbench_eval run -c config.yaml --evaluation eval_point.json
+
+# 按自进化经验跨任务泛化评估体系处理台账，返回总的效果评估
+python -m crossbench_eval evaluate -c config.yaml --study exp1 -o evaluation_report.json
+
+# 或直接处理观测/设计 JSON（无需连节点）
+python -m crossbench_eval evaluate --observations observations.json --design design.json
 ```
 
 `run` 退出码：所有选中的 (case, benchmark) 绑定都取得通过校验的终态结果为 `0`，否则 `1`。
+`evaluate` 输出逐任务对指标、交叉矩阵与 `overall` 总的效果评估；观测/设计不合法时退出码 `2`。
 
 ### HTTP 服务：PAOS Forge Tool API（与拉取普通评测节点相同）
 
@@ -170,9 +215,10 @@ Session 仍由各自基准 Skill 管理，本节点内部按它们的节点元�
 | tool_id | 语义 | 说明 |
 | --- | --- | --- |
 | `crossbench.benchmark.describe` | query | 已配置评测节点实时 describe 原始能力 + 各自节点元数据；只读，不启动评测 |
-| `crossbench.benchmark.run` | session | 对一个被测策略发起一次跨基准评测（参数可全部省略 = 跑配置里的 cases）；返回 `invocation_id`，轮询 status/result，支持 stop |
+| `crossbench.benchmark.run` | session | 对一个被测策略发起一次跨基准评测（参数可全部省略 = 跑配置里的 cases）；返回 `invocation_id`，轮询 status/result，支持 stop；可带 `evaluation` 标注 |
+| `crossbench.evaluation.report` | query | 按评估指标体系处理 study 台账或内联 `observations`/`design`，返回逐任务对指标与总的效果评估 |
 
-短名别名 `benchmark.describe` / `benchmark.run` 也可解析（每次返回 canonical id）。
+短名别名 `benchmark.describe` / `benchmark.run` / `evaluation.report` 也可解析（每次返回 canonical id）。
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
@@ -180,6 +226,7 @@ Session 仍由各自基准 Skill 管理，本节点内部按它们的节点元�
 | `GET` | `/tools/{tool_id}` | ToolSpec |
 | `GET` | `/tools/{tool_id}/context` | ToolContext（`ready: true`、`binding_error: null`） |
 | `POST` | `/tools/benchmark.controller/{operation}:invoke` | Query 调用：`describe` → 200，`response` 为已配置平台快照 |
+| `POST` | `/tools/evaluation.controller/report:invoke` | Query 调用：按评估体系返回总的效果评估（`response`） |
 | `POST` | `/tools/{tool_id}:invoke` | Session 调用：`run` → 202 `{"invocation_id", "phase": "running"}` |
 | `GET` | `/invocations/{invocation_id}` | `phase`：`running` / `completed` / `failed` / `stopped` |
 | `GET` | `/invocations/{invocation_id}/result` | `202 {"status": "pending"}` → `200 {"status": "available", "result": {"status", "outputs"}}` |
@@ -198,9 +245,27 @@ Session 仍由各自基准 Skill 管理，本节点内部按它们的节点元�
       "libero": {"suite": "libero_10", "task_ids": [0], "init_state_ids": [0]}
     }
   ],
-  "output_dir": "runs/crossbench"
+  "output_dir": "runs/crossbench",
+  "evaluation": {
+    "study_id": "exp1",
+    "points": [
+      {
+        "target": "dynamic_001",
+        "role": "matched",
+        "source": "A1",
+        "t": 0,
+        "source_budget": 10
+      }
+    ]
+  }
 }
 ```
+
+- `evaluation`（可选）：给本次 run 的原生结果打评估观测标注，run 结束后把每个
+  (target, benchmark) 中 `status=ok` 且 `batch_status=succeeded` 的 `success_rate`
+  追加到 `<output_dir>/evaluations/<study_id>/observations.jsonl`，并把记录/跳过明细
+  写进 `summary.evaluation` 与 run 目录 `evaluation.json`；`evaluation.design` 可选，
+  会保存为 `<study_id>/design.json` 作为后续 report 的默认评估设计。
 
 - `profiles`：按基准覆盖本次读取的基准 Skill profile（默认用 config）；例如把
   LIBERO 指到两工具常驻 `vlm` profile，本节点就按 `mode=resident_vlm` 适配、
@@ -281,9 +346,42 @@ Invoke-RestMethod -Uri "$base/invocations/$inv/result" | ConvertTo-Json -Depth 8
 | `GET` | `/v1/runs` | 已提交 run 列表 |
 | `GET` | `/v1/runs/{run_id}` | run 状态：`running` / `completed` / `failed` / `stopped` |
 | `GET` | `/v1/runs/{run_id}/result` | 结果：`202 pending` → `200 available`（含完整 summary） |
+| `POST` | `/v1/evaluate` | 按评估体系处理观测：`{"study_id"?, "observations"?, "design"?}` → 总的效果评估 |
+| `GET` | `/v1/evaluations/{study_id}/report` | 读取 `<output_dir>/evaluations/<study_id>/` 台账并返回总的效果评估 |
 
 所有路径统一信封：成功 `{"ok": true, "data": ...}`；失败
 `{"ok": false, "error": {"type", "code", "message", "retryable"}}`。
+
+### 3) Dora / PAOS 接入（作为 Forge ToolEndpoint provider）
+
+除独立 HTTP 服务外，节点也可以像 `ReKep-policy-node` 一样由 Dora 数据流拉起，作为
+一个 Forge ToolEndpoint provider 注册到 PAOS Gateway；外部 agent / 编排层调用
+Gateway 的 HTTP Tool API，Gateway 通过 Dora 端口把 Tool 请求路由到本节点：
+
+```text
+agent / ForgeToolClient ──HTTP──▶ PAOS Gateway（configs/gateway.yaml，默认 :19040）
+                                      │   Dora: crossbench_tool_out ↓ / crossbench_tool_in ↑
+                                      ▼
+                    crossbench provider（python -m crossbench_eval dora 或打包后的 Node）
+                      tool_in（ToolMessage）→ tool_out（ToolMessage）
+                                      │
+                                      └──HTTP──▶ 三个基准 Skill 的 Gateway（19011/19132/19003）
+```
+
+- 配置写在共享 YAML 的 `dora:` 段：`configs/crossbench.yaml`（默认配置，核心
+  `load_config` 忽略该段）；`examples/dora_dataflow.yaml` 是 gateway + provider 的
+  示例数据流。离线检查：`python -m crossbench_eval dora -c configs/crossbench.yaml --check-config`。
+- 一个逻辑 endpoint `crossbench.controller` 暴露三个 operation：`describe` /
+  `report`（query）与 `run`（session，可 stop、支持 status/result）；对应 Tool：
+  `crossbench.benchmark.describe` / `crossbench.benchmark.run` /
+  `crossbench.evaluation.report`，语义与 `serve` 暴露的完全一致。
+- Dora 端口：入 `tick`（续租约/驱动出站刷新）、`tool_in`；出 `tool_out`。query 在
+  工作线程执行后回 `tool.invoke.response(outcome=completed)`；session `run` 立即回
+  `outcome=accepted`，之后按 Forge 协议处理 `tool.status.request` /
+  `tool.result.request` / `tool.control.request(stop)`。结果与 HTTP Tool API 的
+  `result.outputs` 相同（`run_id` / `complete` / `counts` / `summary` / `run_dir`）。
+- 完整路由、协议消息映射、`gateway.yaml` 与 PAOS Node bundle 打包/注册说明见
+  [`docs/paos-integration.md`](docs/paos-integration.md)。
 
 Python 接口：
 
@@ -313,6 +411,12 @@ print(outcome.summary["complete"], outcome.run_dir)
   不允许省略、`null` 或 `all`（避免漏配变成整库全量评测）。
 - `run.poll_interval_s` / `case_timeout_s` 等控制轮询与超时；超时会发 Session
   `stop` 并在 `stop_grace_s` 内收终态。
+- `dora:` 段只由 Dora 层读取（核心 `load_config` 忽略；`check_skill_roots=False`
+  用于 Dora 离线结构校验）：`node.endpoint_id`（默认 `crossbench.controller`）、
+  `operations.<describe|run|report>.max_concurrency`、`inputs.tick/tool_in`、
+  `outputs.tool_out`、`runtime.registration_interval_ms` 与
+  `runtime.max_retained_invocations`。`configs/gateway.yaml` 的
+  `tools.specs[*].endpoint_id` / `tools.providers[0]` 必须与 `endpoint_id` 一致。
 
 ## 各评测节点的硬编码范式条件
 
@@ -373,16 +477,22 @@ Skill 加载失败时也会保存对应的错误记录。`timed_out` 表示调�
 或 `stopped` 批次也可能计为 `ok`，即使完成回合数为零。判断实验完成情况时还需查看
 `batch_status`、`completed_episodes` 和 `total_episodes`。
 单个平台调用出错导致结果不齐时，Forge 返回 `failed`，其余平台的结果仍可从
-`outputs.summary.by_case` 读取。主动停止沿用 `stopped`。本版不计算跨平台综合成功率。
+`outputs.summary.by_case` 读取。主动停止沿用 `stopped`。原生汇总**不计算跨平台综合成功率**，
+只保留各平台原生分数；需要按自研评估体系汇总时，使用下面的评估结果处理指标层。
 
 
 ```text
-<output_dir>/<run_id>/
-├── manifest.json                        本次 run 的配置与 cases 快照
-├── capabilities/<bench>/<key>.json      describe 原始返回（default / suite-<name>）
-├── cases/<case_id>/<benchmark>.json     该节点 run 的原始记录
-├── lanes/<benchmark>.json               该 lane 的基准节点元数据、错误与文件索引
-└── summary.json                         按 Case 组汇总和调度记录
+<output_dir>/                       （默认 runs/crossbench）
+├── <run_id>/
+│   ├── manifest.json                        本次 run 的配置与 cases 快照
+│   ├── capabilities/<bench>/<key>.json      describe 原始返回（default / suite-<name>）
+│   ├── cases/<case_id>/<benchmark>.json     该节点 run 的原始记录
+│   ├── lanes/<benchmark>.json               该 lane 的基准节点元数据、错误与文件索引
+│   ├── evaluation.json                      带 evaluation 标注时：本次记录/跳过的观测明细
+│   └── summary.json                         按 Case 组汇总和调度记录
+└── evaluations/<study_id>/
+    ├── observations.jsonl                   追加式评估观测台账（带分支/预算标注）
+    └── design.json                          可选评估设计（run 的 evaluation.design 保存）
 ```
 
 `cases/<case_id>/<benchmark>.json` 关键字段：
@@ -415,7 +525,173 @@ Skill 加载失败时也会保存对应的错误记录。`timed_out` 表示调�
 - 单个平台未取得终态结果时，记录该 (case, benchmark) 的
   `error`，其它节点/其它 case 继续；`summary.json` 的 `complete` 为 `false`
   并列出错误项。
-- 本节点不计算跨基准统一分数、不把单批结果当官方完整榜单成绩。
+- 本节点原生汇总不计算跨基准统一分数、不把单批结果当官方完整榜单成绩；
+  结论文档的指标由下方评估结果处理层按学习曲线计算。
+
+## 自进化经验跨任务泛化评估（结果处理指标）
+
+按《具身智能体自进化经验的跨任务泛化评估》实现，代码在 `metrics.py`（纯指标计算）与
+`evaluation.py`（观测台账与报告入口），不改变三个评测节点的调用范式与原生返回。
+
+### 指标口径
+
+评估的基本单位是有向任务对 A→B。在目标 B 上按目标预算 t ∈ [0, T] 记录三条学习曲线
+（检查点 0 = t_0 < ... < t_K = T，成功率为主性能量 SR ∈ [0, 1]）：
+
+- `cold`：冷启动分支 P_0(t)
+- `matched`：逻辑匹配源 A 的进化快照分支 P_A(t)
+- `mismatch`：逻辑错配源 C 的进化快照分支 P_C(t)
+
+令 D(t) = P_A(t) − P_0(t)，计算：
+
+| 指标 | 公式 | 说明 |
+|---|---|---|
+| ZTG | D(0) | 获得 B 的首次学习反馈前的即时增益 |
+| ΔAUC | (1/T) ∫_0^T D(t) dt | 主指标；检查点上按预算间距作梯形积分 |
+| FPG | D(T) | 预算终点的末端增益 |
+| FT | ΔAUC / (1 − P̄_0)，P̄_0 = (1/T)∫P_0(t)dt | P̄_0 = 1 时记为 `null` |
+| T_τ(P) | inf {t ∈ [0,T] : P(t) ≥ τ} | 离散检查点上取首次达标预算；未达标为 `null` |
+| EEG_τ | 1 − T_τ(P_A) / T_τ(P_0) | 两组都达标且 T_τ(P_0) > 0 时有效，否则 `null`（附原因） |
+| L_{l,h}(P) / Acceleration_{l,h} | T_h(P) − T_l(P)；1 − L_{l,h}(P_A) / L_{l,h}(P_0) | 未指定 `speed_interval` 时默认 `[max(P_A(0), P_0(0)), min(max P_A, max P_0)]`，在 `speed.interval` 中回显 |
+| LTG | ΔAUC_{A→B} − ΔAUC_{C→B} | 逻辑匹配增益；需要错配分支曲线 |
+| LTG_matrix | (1/K)Σ M_ii − (1/(K(K−1)))Σ_{i≠j} M_ij，M_ij = ΔAUC_{A_i→B_j} | 完整 K×K 交叉设计，`design.matrix` 声明 sources/targets |
+| S_logic(A,B) | 2·m(A,B) / (|C_A| + |C_B|) | m 为功能角色类型一致映射下的最大共享约束数；同时给出两个方向的有向覆盖率 |
+| diagnostic | 按匹配增益与 LTG 的符号分四类 | 仅按 `diagnostic_epsilon`（默认 0.01）符号划分，**未做显著性检验** |
+
+### 观测（observations）
+
+每条观测是一个 `(target, benchmark, role, source, t)` 上的 success_rate；同一曲线必须共享
+同一检查点网格（首点 t=0、末端 T>0），否则该曲线在报告 `errors` 中标记不可用，不崩溃。
+`benchmark` 缺省时按 target case 本身作为曲线键；带 `benchmark` 时曲线键为 `case@bench`。
+
+```json
+{
+  "target": "B1",
+  "benchmark": "libero",
+  "role": "matched",
+  "source": "A1",
+  "t": 3,
+  "source_budget": 10,
+  "success_rate": 0.42,
+  "mismatch_source": "C1",
+  "subgoal_completion": 0.75,
+  "run_id": "…",
+  "invocation_id": "…",
+  "raw_file": "cases/B1/libero.json"
+}
+```
+
+- `role`：`cold`（冷启动）/ `matched`（逻辑匹配，必须有 `source`）/ `mismatch`（逻辑错配，
+  必须有 `source`）/ `source`（源任务自身评估，只用于主表的源任务 SR，不参与曲线积分）。
+- `t`：已使用的目标任务预算（如进化轮次/token）；`source_budget`：源任务预算 n（可选）。
+- `mismatch_source`（可选，仅 matched）：一个目标的错配曲线多于一条时，指定单对 LTG 用哪条；
+  只有一条错配曲线时自动使用，没有则为空并附原因。
+- 来源字段（`run_id` / `invocation_id` / `raw_file` / `completed_episodes` 等）在
+  run 自动记账时一并写入，便于回溯到 `cases/<case_id>/<benchmark>.json`。
+
+### 评估设计（design）
+
+```json
+{
+  "T": 10,
+  "thresholds": [0.3, 0.5],
+  "speed_interval": [0.2, 0.8],
+  "diagnostic_epsilon": 0.01,
+  "matrix": {"sources": ["A1", "A2"], "targets": ["B1", "B2"]},
+  "logic": {
+    "A1": {
+      "roles": {"o": "movable_object", "c": "container"},
+      "constraints": [
+        {"relation": "In", "args": ["o", "c"]},
+        {"relation": "Close", "args": ["c"]}
+      ]
+    }
+  }
+}
+```
+
+- 不传 `design` 时用默认：`thresholds=[0.5]`、`speed_interval` 自动推导、`T` 取曲线末端。
+- `matrix` 也可写 `[{"source": "A1", "target": "B1"}, ...]`；`target` 写 `case` 或 `case@benchmark`。
+- `logic` 按角色功能类型（如 `movable_object` / `container`）做一致映射后计算 S_logic 与有向覆盖率。
+
+### 记录与计算流程
+
+1. **记录观测**：`run --evaluation eval_point.json`，或工具 `crossbench.benchmark.run` 的
+   `arguments.evaluation`（`POST /v1/runs` 的 `evaluation`）。格式：
+
+```json
+{
+  "study_id": "exp1",
+  "points": [
+    {"target": "B1", "role": "cold", "t": 0},
+    {"target": "B1", "role": "matched", "source": "A1", "t": 0, "source_budget": 10},
+    {"target": "C1", "role": "source", "source_budget": 10},
+    {"target": "B1", "role": "mismatch", "source": "C1", "t": 0}
+  ],
+  "design": {"thresholds": [0.3, 0.5]}
+}
+```
+
+每次 run 只会把 `summary.by_case` 中 `status=ok` 且 `batch_status=succeeded`、
+`success_rate` 合法的条目追加到 `<output_dir>/evaluations/<study_id>/observations.jsonl`；
+其余条目记入 `skipped` 及原因。run 结束后 `outputs.summary.evaluation` 与
+`<run_dir>/evaluation.json` 给出 `recorded_count / skipped_count / observations / skipped`。
+`design` 可选，保存为 `<study_id>/design.json` 作为后续报告默认设计。
+
+2. **计算总的效果评估**（任意一种入口，结果一致）：
+
+- CLI：`evaluate -c config.yaml --study exp1`，或 `evaluate --observations obs.json --design design.json`
+- 工具：`crossbench.evaluation.report`（query，`POST /tools/evaluation.controller/report:invoke` 或
+  `POST /tools/crossbench.evaluation.report:invoke`，`arguments` 为 `{"study_id": ...}` 或
+  `{"observations": [...], "design": {...}}`）
+- HTTP：`POST /v1/evaluate`（body 同上），或 `GET /v1/evaluations/{study_id}/report`
+
+**返回的总体效果评估**：
+
+```json
+{
+  "metric_system": "experience-transfer-generalization-v1",
+  "design": {"thresholds": [0.5], "...": "..."},
+  "curves": {"B1@libero": {"cold": [...], "matched": {"A1": [...]}, "mismatch": {"C1": [...]}}},
+  "pairs": [
+    {
+      "pair_id": "A1->B1@libero", "source": "A1", "target": "B1", "benchmark": "libero",
+      "ztg": 0.1, "delta_auc": 0.2, "fpg": 0.3, "ft": 0.25,
+      "eeg": {"0.5": {"threshold": 0.5, "cold_budget": 3, "matched_budget": 1, "eeg": 0.667}},
+      "speed": {"interval": [0.2, 0.6], "acceleration": 0.1},
+      "ltg": 0.15, "mismatch_source": "C1", "source_sr": 0.9,
+      "logic": {"symmetric_similarity": 0.8, "source_covers_target": 0.9, "target_covers_source": 0.7},
+      "diagnostic": {"code": "real_gain_with_logic_attribution", "label": "有实际收益，逻辑匹配进一步提高收益"},
+      "ltg_unavailable_reason": null
+    }
+  ],
+  "matrix": {"sources": [...], "targets": [...], "matrix_values": [[...]], "diagonal_mean": 0.245,
+             "off_diagonal_mean": 0.029, "ltg_matrix": 0.216, "complete": true},
+  "overall": {
+    "pair_count": 4,
+    "metrics": {"ztg": {"mean": ...}, "delta_auc": {"mean": 0.2, "positive_count": 3, "n": 4},
+                "fpg": {...}, "ft": {...}, "ltg": {...}, "acceleration": {...}},
+    "eeg": {"0.5": {"mean": 0.4, "n": 2}},
+    "by_benchmark": {"libero": {...}, "robotwin": {...}, "robodojo": {...}},
+    "diagnostics": {"real_gain_with_logic_attribution": 2, "ltg_unavailable": 1},
+    "findings": {"whether_experience_useful": {...},
+                 "whether_shared_logic_brings_extra_gain": {...},
+                 "whether_accelerates_evolution": {...}},
+    "verdict": {"label": "经验带来正向迁移，且逻辑匹配相对错配对照有额外收益",
+                "delta_auc_direction": "positive", "ltg_direction": "positive"},
+    "summary_zh": "共 4 个任务对完成评估；ΔAUC 均值 +20.00 pp（3/4 为正）；…；判定：…"
+  },
+  "errors": [],
+  "notes": [...]
+}
+```
+
+`overall` 是节点返回的总的效果评估：按每个任务对聚合 ZTG / ΔAUC / FPG / FT / LTG /
+共同区间加速 / EEG_τ 的均值、中位数、极值与正负比例，按 `(case, benchmark)` 给出
+`by_benchmark`（三个评测节点各自汇总），并给出 `findings`（对应文档的三个问题：
+经验是否有用、共享逻辑是否带来额外收益、是否加速后续自进化）与中文判定
+`verdict` / `summary_zh`。缺失的指标（未提供错配分支、基线为 1、未达标等）记为 `null`
+并在 `*_unavailable_reason` / `reason` 中说明，不会被当成 0。
 
 ## 自检
 
@@ -425,7 +701,11 @@ bash scripts/check.sh
 ```
 
 其中包含并发测试：用 `threading.Barrier(3)` 要求三个评测节点的 `run` 调用同时
-到达，验证三平台任务组的并发派发；以及 PAOS Forge Tool API 测试：
+到达，验证三平台任务组的并发派发；Dora 测试覆盖 `dora:` 配置与 gateway/数据流一致性、
+Forge ToolEndpoint 消息编解码与严格校验（无 pyarrow/forge-msgs 时自动走 dict 回退）、
+provider 状态机（query 并发繁忙、session accepted/status/result/stop、终态错误规范化、
+记录淘汰）以及 `FakeNode` + 真实 `_NodeService` 的完整 Dora 事件循环；以及 PAOS
+Forge Tool API 测试：
 `/tools`、`/tools/{id}`、`/tools/{id}/context`、`describe:invoke`、`run` session、
 `/invocations/{id}` / `/result` / `/stop`、`profiles` 覆盖（常驻 `vlm` 不启 policy）。
 

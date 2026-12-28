@@ -14,7 +14,8 @@
 
 Tool：
 - `crossbench.benchmark.describe`（query）→ 已配置评测节点实时能力快照 + skill 信息流
-- `crossbench.benchmark.run`（session）→ 一次跨基准评测：每个 case 只发给绑定的平台，原始返回落盘，按 Case 组汇总原生评测结果
+- `crossbench.benchmark.run`（session）→ 一次跨基准评测：每个 case 只发给绑定的平台，原始返回落盘，按 Case 组汇总原生评测结果；可带 evaluation 标注把结果记入评估观测台账
+- `crossbench.evaluation.report`（query）→ 按自进化经验跨任务泛化评估体系处理观测，返回逐任务对指标与总的效果评估
 
 保留的便捷接口 `/v1/*`：
 
@@ -25,6 +26,8 @@ Tool：
 - `GET  /v1/runs`            已提交 run 列表
 - `GET  /v1/runs/{run_id}`   run 状态
 - `GET  /v1/runs/{run_id}/result`  run 结果
+- `POST /v1/evaluate`        按指标体系处理观测（study_id 或内联 observations + design）
+- `GET  /v1/evaluations/{study_id}/report`  读取台账并按指标体系返回总的效果评估
 """
 
 from __future__ import annotations
@@ -44,6 +47,12 @@ from urllib.parse import parse_qs, urlparse
 from . import __version__
 from .config import BenchmarkConfig, CrossBenchConfig, load_config, parse_cases
 from .errors import ConfigError, CrossBenchError
+from .evaluation import (
+    build_report,
+    observations_path,
+    validate_evaluation_spec,
+    validate_study_id,
+)
 from .gateway import GatewayClient, GatewayError
 from .runner import CrossBenchRunner
 from .skills import load_skill_flow
@@ -51,11 +60,14 @@ from .skills import load_skill_flow
 MAX_BODY_BYTES = 4 * 1024 * 1024
 DEFAULT_HTTP_PORT = 8090
 ENDPOINT_ID = "benchmark.controller"
+EVALUATION_ENDPOINT_ID = "evaluation.controller"
 TOOL_DESCRIBE = "crossbench.benchmark.describe"
 TOOL_RUN = "crossbench.benchmark.run"
+TOOL_REPORT = "crossbench.evaluation.report"
 TOOL_ALIASES = {
     "benchmark.describe": TOOL_DESCRIBE,
     "benchmark.run": TOOL_RUN,
+    "evaluation.report": TOOL_REPORT,
 }
 _PROFILES_SCHEMA = {
     "type": "object",
@@ -104,6 +116,31 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
                 },
                 "cases": {"type": "array"},
                 "output_dir": {"type": "string", "minLength": 1},
+                "evaluation": {"type": "object"},
+            },
+        },
+        "output_schema": {"type": "object", "additionalProperties": True},
+        "readiness": [],
+    },
+    TOOL_REPORT: {
+        "tool_id": TOOL_REPORT,
+        "implementation_id": "crossbench.evaluation",
+        "endpoint_id": EVALUATION_ENDPOINT_ID,
+        "operation": "report",
+        "semantics": "query",
+        "description": (
+            "Process recorded evaluation observations with the self-evolution "
+            "cross-task generalization metric system (S_logic / ZTG / delta-AUC / FPG / "
+            "FT / EEG_tau / common-interval acceleration / LTG / LTG matrix) and "
+            "return per-pair metrics plus an overall effect evaluation."
+        ),
+        "input_schema": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "study_id": {"type": "string", "minLength": 1},
+                "observations": {"type": "array"},
+                "design": {"type": "object"},
             },
         },
         "output_schema": {"type": "object", "additionalProperties": True},
@@ -374,9 +411,12 @@ class _NodeService:
         inline_cases: list[Any] | None = None,
         output_dir: str | None = None,
         profiles: Any = None,
+        evaluation: Any = None,
     ) -> dict[str, Any]:
         if inline_cases is not None and case_ids is not None:
             raise ConfigError("cases 和 case_ids 不能同时提供")
+        if evaluation is not None:
+            validate_evaluation_spec(evaluation)
 
         benchmarks = self._benchmarks_with_profiles(profiles)
         cases_for_cfg = self.config.cases
@@ -431,7 +471,7 @@ class _NodeService:
             self._runs[run_id] = entry
         thread = threading.Thread(
             target=self._execute,
-            args=(run_config, run_id, selected_ids, stop_event),
+            args=(run_config, run_id, selected_ids, stop_event, evaluation),
             name=f"crossbench-run-{run_id}",
             daemon=True,
         )
@@ -443,18 +483,46 @@ class _NodeService:
             arguments = {}
         if not isinstance(arguments, dict):
             raise ConfigError("arguments 必须是 object")
-        unknown = sorted(set(arguments) - {"profiles", "cases", "case_ids", "output_dir"})
+        unknown = sorted(
+            set(arguments) - {"profiles", "cases", "case_ids", "output_dir", "evaluation"}
+        )
         if unknown:
             raise ConfigError(
                 f"不支持的 run 参数 {unknown}；"
-                "只允许 ['profiles', 'cases', 'case_ids', 'output_dir']"
+                "只允许 ['profiles', 'cases', 'case_ids', 'output_dir', 'evaluation']"
             )
         return self.start_run(
             case_ids=arguments.get("case_ids"),
             inline_cases=arguments.get("cases"),
             output_dir=arguments.get("output_dir"),
             profiles=arguments.get("profiles"),
+            evaluation=arguments.get("evaluation"),
         )
+
+    def evaluation_report(self, arguments: Any = None) -> dict[str, Any]:
+        """按指标体系处理观测（study 台账或内联 observations），返回总的效果评估。"""
+        if arguments is None:
+            arguments = {}
+        if not isinstance(arguments, dict):
+            raise ConfigError("arguments 必须是 object")
+        unknown = sorted(set(arguments) - {"study_id", "observations", "design"})
+        if unknown:
+            raise ConfigError(
+                f"不支持的 report 参数 {unknown}；只允许 ['study_id', 'observations', 'design']"
+            )
+        return build_report(
+            self.config.run.output_dir,
+            study_id=arguments.get("study_id"),
+            observations=arguments.get("observations"),
+            design=arguments.get("design"),
+        )
+
+    def study_exists(self, study_id: str) -> bool:
+        try:
+            validate_study_id(study_id)
+        except ConfigError:
+            return False
+        return observations_path(self.config.run.output_dir, study_id).is_file()
 
     def _execute(
         self,
@@ -462,10 +530,14 @@ class _NodeService:
         run_id: str,
         case_ids: list[str] | None,
         stop_event: threading.Event | None = None,
+        evaluation: dict[str, Any] | None = None,
     ) -> None:
         try:
             outcome = self._runner(config).run(
-                case_ids=case_ids, run_id=run_id, stop_event=stop_event
+                case_ids=case_ids,
+                run_id=run_id,
+                stop_event=stop_event,
+                evaluation=evaluation,
             )
             stopped = stop_event is not None and stop_event.is_set()
             with self._lock:
@@ -700,6 +772,18 @@ class _Handler(BaseHTTPRequestHandler):
                 }
             )
             return
+        if (
+            len(parts) == 4
+            and parts[:2] == ["v1", "evaluations"]
+            and parts[3] == "report"
+        ):
+            study_id = parts[2]
+            if not service.study_exists(study_id):
+                raise _HTTPError(
+                    404, "study_not_found", f"evaluation study not found: {study_id}"
+                )
+            self._ok(service.evaluation_report({"study_id": study_id}))
+            return
         raise _HTTPError(404, "not_found", f"unknown path: {parsed.path}")
 
     # ---- POST ----
@@ -725,26 +809,22 @@ class _Handler(BaseHTTPRequestHandler):
         parts = [part for part in parsed.path.split("/") if part]
         service = self.server.service
 
-        if (
-            len(parts) == 3
-            and parts[0] == "tools"
-            and parts[2].endswith(":invoke")
-            and parts[1] != ENDPOINT_ID
-        ):
-            raise _HTTPError(
-                404, "endpoint_not_found", f"endpoint not found: {parts[1]}"
-            )
         if len(parts) == 3 and parts[0] == "tools" and parts[2].endswith(":invoke"):
+            endpoint = parts[1]
             operation = parts[2][: -len(":invoke")]
+            if endpoint not in (ENDPOINT_ID, EVALUATION_ENDPOINT_ID):
+                raise _HTTPError(
+                    404, "endpoint_not_found", f"endpoint not found: {endpoint}"
+                )
             body = self._read_json_body()
             arguments = self._invoke_arguments(body)
-            if operation == "describe":
+            if endpoint == ENDPOINT_ID and operation == "describe":
                 report = service.describe_crossbench(arguments)
                 self._ok(
                     {"endpoint_id": ENDPOINT_ID, "operation": operation, "response": report}
                 )
                 return
-            if operation == "run":
+            if endpoint == ENDPOINT_ID and operation == "run":
                 snapshot = service.start_run_from_arguments(arguments)
                 run_id = snapshot["run_id"]
                 self._ok(
@@ -756,6 +836,16 @@ class _Handler(BaseHTTPRequestHandler):
                         "run_id": run_id,
                     },
                     status=202,
+                )
+                return
+            if endpoint == EVALUATION_ENDPOINT_ID and operation == "report":
+                report = service.evaluation_report(arguments)
+                self._ok(
+                    {
+                        "endpoint_id": EVALUATION_ENDPOINT_ID,
+                        "operation": "report",
+                        "response": report,
+                    }
                 )
                 return
             raise _HTTPError(
@@ -770,7 +860,10 @@ class _Handler(BaseHTTPRequestHandler):
             body = self._read_json_body()
             arguments = self._invoke_arguments(body)
             if spec["semantics"] == "query":
-                report = service.describe_crossbench(arguments)
+                if canonical == TOOL_DESCRIBE:
+                    report = service.describe_crossbench(arguments)
+                else:
+                    report = service.evaluation_report(arguments)
                 self._ok(
                     {
                         "tool_id": canonical,
@@ -811,20 +904,34 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if parts == ["v1", "runs"]:
             body = self._read_json_body()
-            unknown = sorted(set(body) - {"case_ids", "cases", "output_dir", "profiles"})
+            unknown = sorted(
+                set(body) - {"case_ids", "cases", "output_dir", "profiles", "evaluation"}
+            )
             if unknown:
                 raise _HTTPError(
                     400,
                     "invalid_request",
-                    f"不支持的字段 {unknown}；只允许 ['case_ids', 'cases', 'output_dir', 'profiles']",
+                    f"不支持的字段 {unknown}；只允许 ['case_ids', 'cases', 'evaluation', 'output_dir', 'profiles']",
                 )
             snapshot = service.start_run(
                 case_ids=body.get("case_ids"),
                 inline_cases=body.get("cases"),
                 output_dir=body.get("output_dir"),
                 profiles=body.get("profiles"),
+                evaluation=body.get("evaluation"),
             )
             self._ok(snapshot, status=202)
+            return
+        if parts == ["v1", "evaluate"]:
+            body = self._read_json_body()
+            unknown = sorted(set(body) - {"study_id", "observations", "design"})
+            if unknown:
+                raise _HTTPError(
+                    400,
+                    "invalid_request",
+                    f"不支持的字段 {unknown}；只允许 ['design', 'observations', 'study_id']",
+                )
+            self._ok(service.evaluation_report(body))
             return
         raise _HTTPError(404, "not_found", f"unknown path: {parsed.path}")
 

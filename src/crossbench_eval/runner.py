@@ -30,6 +30,7 @@ from typing import Any, Callable
 
 from .config import BenchmarkConfig, CaseConfig, CrossBenchConfig, load_config
 from .errors import ConfigError, CrossBenchError
+from .evaluation import record_run_evaluation, validate_evaluation_spec
 from .gateway import GatewayClient, GatewayError
 from .paradigms import build_describe_arguments, build_run_arguments
 from .results import summarize_cases, summary_entry
@@ -198,7 +199,10 @@ class CrossBenchRunner:
         *,
         run_id: str | None = None,
         stop_event: threading.Event | None = None,
+        evaluation: dict[str, Any] | None = None,
     ) -> RunOutcome:
+        if evaluation is not None:
+            validate_evaluation_spec(evaluation)
         cases = self._select_cases(case_ids)
         groups = self._group_by_benchmark(cases)
         if run_id is None:
@@ -254,6 +258,16 @@ class CrossBenchRunner:
                 lanes[benchmark] = futures[benchmark].result()
 
         summary = self._assemble_summary(run_id, started_at, cases, lanes)
+        if evaluation is not None:
+            try:
+                summary["evaluation"] = record_run_evaluation(
+                    run_dir, summary, evaluation, self.config.run.output_dir
+                )
+            except Exception as exc:  # noqa: BLE001 - 记录观测失败不推翻已经完成的评测
+                summary["evaluation"] = {
+                    "study_id": evaluation.get("study_id") if isinstance(evaluation, dict) else None,
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
         _write_json(run_dir / "summary.json", summary)
         self._emit(
             f"[run {run_id}] finished complete={summary['complete']} "

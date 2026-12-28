@@ -91,7 +91,8 @@ def _resolve_path(raw: str, base_dir: Path) -> Path:
     return path.resolve()
 
 
-def load_config(path: str | Path) -> CrossBenchConfig:
+def load_config(path: str | Path, *, check_skill_roots: bool = True) -> CrossBenchConfig:
+    """加载配置；``check_skill_roots=False`` 只做离线结构校验（Dora 打包自检用）。"""
     config_path = Path(path)
     if not config_path.is_file():
         raise ConfigError(f"配置文件不存在: {config_path}")
@@ -128,7 +129,7 @@ def load_config(path: str | Path) -> CrossBenchConfig:
         skill_root = _resolve_path(
             _require_str(entry.get("skill_root"), f"benchmarks.{name}.skill_root"), base_dir
         )
-        if not skill_root.is_dir():
+        if check_skill_roots and not skill_root.is_dir():
             raise ConfigError(f"benchmarks.{name}.skill_root 目录不存在: {skill_root}")
         profile = _require_str(entry.get("profile"), f"benchmarks.{name}.profile")
         gateway_url = entry.get("gateway_url")

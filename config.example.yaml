@@ -88,3 +88,32 @@ cases:
       suite: libero_spatial
       task_ids: [1]
       init_state_ids: [0]
+
+# Dora / PAOS 接入（python -m crossbench_eval dora --config <本文件>）。
+# 核心 load_config 忽略本段；本节点作为 Forge ToolEndpoint provider 注册到
+# PAOS Gateway：一个逻辑 endpoint crossbench.controller 暴露 describe / run /
+# report 三个操作，经 tool_in / tool_out 两个 Dora 端口交换 ToolMessage。
+# gateway.yaml 与示例数据流见 configs/gateway.yaml、examples/dora_dataflow.yaml。
+dora:
+  node:
+    # 必须与 gateway.yaml 的 tools.specs[*].endpoint_id 和 tools.providers 一致
+    endpoint_id: crossbench.controller
+  operations:
+    # describe/report 是 query：允许并发执行；run 是 session：同一时刻只跑一批，
+    # 避免多个跨基准评测同时争用评测节点和本节点输出目录。
+    describe:
+      max_concurrency: 4
+    run:
+      max_concurrency: 1
+    report:
+      max_concurrency: 4
+  inputs:
+    tick: tick
+    tool_in: tool_in
+  outputs:
+    tool_out: tool_out
+  runtime:
+    # 周期性 endpoint.register 续租约；必须小于 gateway.yaml 的 tools.lease_ttl_ms
+    registration_interval_ms: 1000
+    # 终态 invocation 记录最多保留多少条（供网关补查 status/result）
+    max_retained_invocations: 64

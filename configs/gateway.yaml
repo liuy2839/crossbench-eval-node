@@ -1,0 +1,95 @@
+# 跨基准评测节点的 PAOS Gateway 配置（单 provider 节点示例）。
+#
+# 该 gateway 把三个 Tool 暴露给 agent / 编排层，并通过 Dora 端口把请求路由到
+# crossbench provider 节点（python -m crossbench_eval dora）：
+#   tools.providers[0].input_id  = crossbench_tool_in  ← crossbench/tool_out
+#   tools.providers[0].output_id = crossbench_tool_out → crossbench/tool_in
+#
+# 端口 19040 避免与三个评测节点（19011 / 19132 / 19003）冲突；部署时按需修改。
+host: 127.0.0.1
+port: 19040
+joint_order: []
+image_input_ids: []
+readiness:
+  require_proprio_state: false
+  require_images: false
+tools:
+  enabled: true
+  # provider 每注册周期续租约；lease_ttl_ms 需明显大于 dora.runtime.registration_interval_ms
+  lease_ttl_ms: 15000
+  # query 调用（describe/report）以及 session 握手/状态/结果/控制交换的超时；
+  # session run 本身的墙钟不受此值限制（可长时间运行，由 status/result 轮询）。
+  invoke_timeout_ms: 300000
+  request_input_id: tool_request
+  response_output_id: tool_response
+  retention_sec: 3600
+  specs:
+    - tool_id: crossbench.benchmark.describe
+      implementation_id: crossbench.benchmark
+      endpoint_id: crossbench.controller
+      operation: describe
+      semantics: query
+      description: >-
+        Read the live capability snapshot of the configured evaluation nodes
+        (RoboDojo / RoboTwin / LIBERO) together with the skill-flow metadata
+        the crossbench node adapts to. Query before planning a run.
+      input_schema:
+        type: object
+        additionalProperties: false
+        properties:
+          profiles:
+            type: object
+            additionalProperties: {type: string, minLength: 1}
+      output_schema: {type: object, additionalProperties: true}
+      readiness: []
+    - tool_id: crossbench.benchmark.run
+      implementation_id: crossbench.benchmark
+      endpoint_id: crossbench.controller
+      operation: run
+      semantics: session
+      description: >-
+        Run one cross-benchmark evaluation batch: every selected case is
+        evaluated only on its bound platforms through each node's Gateway Tool
+        API; summary.by_case groups native results by case and platform.
+        Arguments may be omitted to evaluate the configured cases. Optional
+        evaluation annotation records the run into the metric-system ledger.
+      input_schema:
+        type: object
+        additionalProperties: false
+        properties:
+          profiles:
+            type: object
+            additionalProperties: {type: string, minLength: 1}
+          case_ids:
+            type: array
+            items: {type: string, minLength: 1}
+          cases:
+            type: array
+            items: {type: object}
+          output_dir: {type: string, minLength: 1}
+          evaluation: {type: object}
+      output_schema: {type: object, additionalProperties: true}
+      readiness: []
+    - tool_id: crossbench.evaluation.report
+      implementation_id: crossbench.evaluation
+      endpoint_id: crossbench.controller
+      operation: report
+      semantics: query
+      description: >-
+        Process recorded evaluation observations with the self-evolution
+        cross-task generalization metric system (S_logic / ZTG / delta-AUC /
+        FPG / FT / EEG_tau / common-interval acceleration / LTG / LTG matrix)
+        and return per-pair metrics plus an overall effect evaluation.
+      input_schema:
+        type: object
+        additionalProperties: false
+        properties:
+          study_id: {type: string, minLength: 1}
+          observations: {type: array}
+          design: {type: object}
+      output_schema: {type: object, additionalProperties: true}
+      readiness: []
+  providers:
+    - endpoint_id: crossbench.controller
+      input_id: crossbench_tool_in
+      output_id: crossbench_tool_out

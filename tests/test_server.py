@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import httpx
+import pytest
 import yaml
 
 from conftest import default_case, write_config
@@ -239,8 +240,9 @@ def test_paos_tool_api_describe_and_run_session(
         assert [t["tool_id"] for t in listed] == [
             "crossbench.benchmark.describe",
             "crossbench.benchmark.run",
+            "crossbench.evaluation.report",
         ]
-        assert [t["semantics"] for t in listed] == ["query", "session"]
+        assert [t["semantics"] for t in listed] == ["query", "session", "query"]
         assert all(t["available"] is True for t in listed)
 
         spec = client.get("/tools/crossbench.benchmark.run").json()["data"]
@@ -487,3 +489,162 @@ def test_invalid_outputs_fail_dispatch_but_keep_raw_and_peers(
         raw_path = Path(outputs["run_dir"]) / group["libero"]["raw_file"]
         raw = json.loads(raw_path.read_text(encoding="utf-8"))
         assert raw["terminal_result"]["result"]["outputs"] == {}
+
+
+EVAL_OBSERVATIONS = [
+    {"target": "B1", "role": "cold", "t": 0.0, "success_rate": 0.0},
+    {"target": "B1", "role": "cold", "t": 1.0, "success_rate": 0.25},
+    {"target": "B1", "role": "matched", "source": "A1", "t": 0.0, "success_rate": 0.15},
+    {"target": "B1", "role": "matched", "source": "A1", "t": 1.0, "success_rate": 0.55},
+]
+
+
+def test_evaluation_report_tool_and_http_evaluate(
+    tmp_path: Path, skill_trees: dict[str, Path], gateway_factory
+) -> None:
+    path = write_config(tmp_path / "cb.yaml", skill_trees)
+    with running_server(load_config(path), gateway_factory) as (client, _logs):
+        spec = client.get("/tools/crossbench.evaluation.report").json()["data"]
+        assert spec["endpoint_id"] == "evaluation.controller"
+        assert spec["operation"] == "report"
+        assert spec["semantics"] == "query"
+        alias_spec = client.get("/tools/evaluation.report").json()["data"]
+        assert alias_spec["tool_id"] == "crossbench.evaluation.report"
+
+        response = client.post(
+            "/tools/evaluation.controller/report:invoke",
+            json={"arguments": {"observations": EVAL_OBSERVATIONS, "design": {"thresholds": [0.5]}}},
+        )
+        assert response.status_code == 200
+        data = response.json()["data"]
+        assert data["endpoint_id"] == "evaluation.controller"
+        assert data["operation"] == "report"
+        report = data["response"]
+        assert report["overall"]["pair_count"] == 1
+        pair = report["pairs"][0]
+        assert pair["delta_auc"] == pytest.approx(0.225)
+        assert pair["ztg"] == pytest.approx(0.15)
+        assert pair["fpg"] == pytest.approx(0.3)
+        assert pair["ltg"] is None
+
+        via_tool = client.post(
+            "/tools/evaluation.report:invoke",
+            json={"arguments": {"observations": EVAL_OBSERVATIONS}},
+        )
+        assert via_tool.status_code == 200
+        tool_data = via_tool.json()["data"]
+        assert tool_data["tool_id"] == "crossbench.evaluation.report"
+        assert tool_data["result"]["status"] == "succeeded"
+        assert tool_data["result"]["outputs"]["overall"]["pair_count"] == 1
+
+        via_http = client.post("/v1/evaluate", json={"observations": EVAL_OBSERVATIONS})
+        assert via_http.status_code == 200
+        assert via_http.json()["data"]["pairs"][0]["delta_auc"] == pytest.approx(0.225)
+
+        assert client.post("/v1/evaluate", json={}).status_code == 400
+        assert client.post("/v1/evaluate", json={"bad": 1}).status_code == 400
+        assert client.post(
+            "/v1/evaluate", json={"observations": [{"target": "B1"}]}
+        ).status_code == 400
+        assert client.get("/v1/evaluations/nope/report").status_code == 404
+        unknown_endpoint = client.post(
+            "/tools/unknown.controller/report:invoke", json={"arguments": {}}
+        )
+        assert unknown_endpoint.status_code == 404
+        unknown_operation = client.post(
+            "/tools/evaluation.controller/describe:invoke", json={"arguments": {}}
+        )
+        assert unknown_operation.status_code == 404
+
+
+def test_evaluation_recording_via_run_arguments_and_study_report(
+    tmp_path: Path,
+    skill_trees: dict[str, Path],
+    fake_gateways: dict,
+    gateway_factory,
+) -> None:
+    path = write_config(tmp_path / "cb.yaml", skill_trees)
+    with running_server(load_config(path), gateway_factory) as (client, _logs):
+        bad = client.post(
+            "/v1/runs",
+            json={"evaluation": {"study_id": "exp1", "points": []}},
+        )
+        assert bad.status_code == 400
+        for gateway in fake_gateways.values():
+            assert gateway.run_calls == []
+
+        def run_point(rate: float, role: str, t: float, source: str | None = None) -> dict:
+            for gateway in fake_gateways.values():
+                gateway.success_rate = rate
+            point = {"target": "case_001", "role": role, "t": t}
+            if source is not None:
+                point["source"] = source
+            started = client.post(
+                "/tools/crossbench.benchmark.run:invoke",
+                json={"arguments": {"evaluation": {"study_id": "exp1", "points": [point]}}},
+            )
+            assert started.status_code == 202
+            inv_id = started.json()["data"]["invocation_id"]
+            phase = _wait_invocation(client, inv_id)
+            assert phase["phase"] == "completed"
+            result = client.get(f"/invocations/{inv_id}/result").json()["data"]["result"]
+            assert result["status"] == "succeeded"
+            evaluation = result["outputs"]["summary"]["evaluation"]
+            assert evaluation["study_id"] == "exp1"
+            assert evaluation["recorded_count"] == 3
+            assert evaluation["skipped_count"] == 0
+            return result["outputs"]
+
+        run_point(0.0, "cold", 0)
+        run_point(0.2, "cold", 1)
+        run_point(0.1, "matched", 0, source="A1")
+        run_point(0.5, "matched", 1, source="A1")
+
+        report_response = client.get("/v1/evaluations/exp1/report")
+        assert report_response.status_code == 200
+        report = report_response.json()["data"]
+        assert report["observation_count"] == 12
+        assert len(report["pairs"]) == 3
+        for pair in report["pairs"]:
+            assert pair["delta_auc"] == pytest.approx(0.2)
+        assert report["overall"]["metrics"]["delta_auc"]["mean"] == pytest.approx(0.2)
+        assert set(report["overall"]["by_benchmark"]) == {"robodojo", "robotwin", "libero"}
+
+        # 同一個 report 也可通过工具调用读取已落盘的台账
+        via_tool = client.post(
+            "/tools/crossbench.evaluation.report:invoke",
+            json={"arguments": {"study_id": "exp1"}},
+        )
+        assert via_tool.status_code == 200
+        tool_report = via_tool.json()["data"]["response"]
+        assert tool_report["overall"]["pair_count"] == 3
+
+        # /v1/runs 同样接受 evaluation 字段：补充两条错配分支观测
+        for rate, t in ((0.0, 0), (0.0, 1)):
+            for gateway in fake_gateways.values():
+                gateway.success_rate = rate
+            started = client.post(
+                "/v1/runs",
+                json={
+                    "evaluation": {
+                        "study_id": "exp1",
+                        "points": [
+                            {
+                                "target": "case_001",
+                                "role": "mismatch",
+                                "source": "C1",
+                                "t": t,
+                            }
+                        ],
+                    }
+                },
+            )
+            assert started.status_code == 202
+            snapshot = _wait_run(client, started.json()["data"]["run_id"])
+            assert snapshot["status"] == "completed"
+        updated = client.get("/v1/evaluations/exp1/report").json()["data"]
+        assert updated["observation_count"] == 18
+        assert all(pair["ltg"] is not None for pair in updated["pairs"])
+        for pair in updated["pairs"]:
+            # ΔAUC_C = mean(0, -0.2) = -0.1，LTG = 0.2 - (-0.1) = 0.3
+            assert pair["ltg"] == pytest.approx(0.3)
